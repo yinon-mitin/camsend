@@ -12,8 +12,10 @@ makes a new copy.
 Open it from the bar icon, or from the Omarchy menu under Trigger. In Files, right-click
 videos or folders and choose Convert on Mac mini.
 
-The originals are only read. Results arrive in `~/Videos/CamSend`, and a copy
-stays in the destination folder on the mini. A video that fails keeps its copy in
+The originals are only read. Results arrive in `~/Videos/CamSend`. Once the
+checksum of a result matches here, it is deleted on the mini (with `fetchTo` empty,
+results stay there). If the mini has no room for everything, files go over in batches.
+A video that fails keeps its copy in
 `<destination>/.camsend/failed`.
 
 ## Overnight

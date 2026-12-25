@@ -17,6 +17,8 @@ script (mini/camsend-worker), copied over at the start of each run.
 
 The mini keeps converting without us. What it still owes us is written down in
 wanted.json, so a job cut short is finished by the next `start`, card or no card.
+A result is deleted there once its copy here has the same checksum. When the mini has
+no room for everything, files go over in batches, as results come back.
 """
 import argparse
 import fcntl
@@ -51,6 +53,8 @@ STATE = None      # set by private_state_dir()
 POLL = float(env("CAMSEND_POLL", "2"))
 RECONNECT = float(env("CAMSEND_RECONNECT", 24 * 3600))    # how long to wait for a lost mini
 RESERVE = int(env("CAMSEND_RESERVE", 10 ** 9))            # bytes to leave free on this disk
+ROOM = int(env("CAMSEND_ROOM", 2 * 10 ** 9))              # and on the mini's disk
+GRACE = float(env("CAMSEND_GRACE", "60"))                 # for a disk to show what was deleted
 RETRIES = 5
 HUNG = 90      # seconds after which a command on the mini counts as lost
 
@@ -264,10 +268,11 @@ class Mini:
             time.sleep(min(POLL, 1))
         return False
 
-    def run(self, line, **kwargs):
+    def run(self, line, timeout=HUNG, **kwargs):
         command = [*self.command(), line]
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=HUNG, **kwargs)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout,
+                                    **kwargs)
         except subprocess.TimeoutExpired:
             self.hung = True
             return subprocess.CompletedProcess(command, 255, "", "no answer")
@@ -301,7 +306,7 @@ class Mini:
         if result.returncode:
             raise JobError("connect", result.stderr.strip())
         status = {"running": False, "done": {}, "queued": {}, "failed": set(), "kept": 0,
-                  "sizes": {}, "current": None}
+                  "free": 0, "sizes": {}, "current": None}
         for line in result.stdout.splitlines():
             kind, *fields = line.split("\t")
             if kind == "running":
@@ -313,6 +318,8 @@ class Mini:
                 status["failed"].add(fields[0])
             elif kind == "queued" and len(fields) == 2 and CLIP_ID.fullmatch(fields[0]):
                 status["queued"][fields[0]] = fields[1]
+            elif kind == "free" and fields:
+                status["free"] = number(fields[0]) * 1024
             elif kind == "kept":
                 status["kept"] += 1
             elif kind == "current" and len(fields) == 5:
@@ -382,9 +389,25 @@ class Mini:
         if part.stat().st_size != int(answer):
             part.unlink()
             raise JobError("fetch", f"{output} arrived incomplete")
+        # The mini's copy is deleted on the strength of this, so read both files back.
+        patience = HUNG + int(answer) / 50e6
+        theirs = self.run(f"shasum -a 256 < {quoted}", timeout=patience)
+        if theirs.returncode:
+            raise JobError("connect", theirs.stderr.strip())
+        with part.open("rb") as handle:
+            os.fsync(handle.fileno())
+            ours = hashlib.file_digest(handle, "sha256").hexdigest()
+        if theirs.stdout.split()[:1] != [ours]:
+            part.unlink()
+            raise JobError("fetch", f"{output} arrived damaged")
         target = free_path(folder, stem)
         part.rename(target)
         return target
+
+    def drop(self, ident, size):
+        """Delete a result that is safely here. Refused if it is not the file we took."""
+        if self.worker("drop", ident, str(size)).returncode == 255:
+            raise JobError("connect")
 
 
 class Job:
@@ -392,7 +415,7 @@ class Job:
 
     def __init__(self):
         self.data = {"phase": "connecting", "total": 0, "sent": 0, "converted": 0, "failed": [],
-                     "kept": 0, "fetched": 0, "to_fetch": 0, "waiting": False,
+                     "kept": 0, "making_room": False, "fetched": 0, "to_fetch": 0, "waiting": False,
                      "skipped": 0, "copy_percent": 0, "current": None, "error": None,
                      "detail": "", "finished_at": None, "started_at": time.time(),
                      "files": [], "progress": progress_of([], True), "folder": "",
@@ -546,6 +569,25 @@ def expand(files, results):
     return paths
 
 
+def variant_of(options):
+    return f"{options.bits}bit q{options.quality}"
+
+
+def renew(options, asked, fetched):
+    """Fresh ids for files to convert once more: on request, or because the result is gone.
+
+    Returns the files under their new ids, and (new id -> usual id).
+    """
+    files, usual = {}, {}
+    for ident, path in asked.items():
+        if options.again or (ident in fetched and not Path(fetched[ident]).exists()):
+            fresh = clip_id(path, variant=f"{variant_of(options)} {options.again or time.time()}")
+            usual[fresh] = ident
+            ident = fresh
+        files[ident] = path
+    return files, usual
+
+
 def gather(options, files, results):
     """(id -> original path) asked for now, and how many files were skipped.
 
@@ -554,9 +596,8 @@ def gather(options, files, results):
     if files:
         paths = expand(files, results)
         usable = [p for p in paths if p.suffix.lower() in VIDEO and p.is_file()]
-        # Asked for by hand: other settings, or `again`, make it a new conversion.
-        variant = f"{options.bits}bit q{options.quality} {options.again}"
-        return {clip_id(p, variant=variant): p for p in usable} or None, len(paths) - len(usable)
+        # Asked for by hand: other settings make it a new conversion.
+        return {clip_id(p, variant=variant_of(options)): p for p in usable} or None, len(paths) - len(usable)
     card = find_card(options.source)
     if card is None:
         return None, 0
@@ -579,7 +620,7 @@ def run_job(options):
     wanted, fetched = read_wanted(), read_fetched()
     if asked is None and (options.files or not wanted):
         raise JobError("no-video" if options.files else "no-card")
-    asked = asked or {}
+    asked, usual = renew(options, asked or {}, fetched) if options.files else (asked or {}, {})
     job.update(skipped=skipped)
     if not mini.connect(options.keep):
         raise JobError("connect")
@@ -634,11 +675,6 @@ def run_job(options):
                  output_size=size_of(Path(here)) if here else status["sizes"].get(ident, 0))
     job.update(already=[str(sources[i]) for i in already])
 
-    needed = sum(sources[i].stat().st_size for i in to_send) * 1.3 / 1024   # copies plus output
-    if needed > number(prepared.stdout.strip()):
-        mini.worker("eof")
-        raise JobError("space")
-
     def refresh():
         now = mini.status()
         failed = {names[i] for i in pending if i in now["failed"]}
@@ -650,6 +686,14 @@ def run_job(options):
 
     def bring_back(now):
         for ident in [i for i in wanted if i in now["done"]]:
+            here = Path(fetched[ident]) if ident in fetched else None
+            if here and here.is_file():       # cut short last time before the deletion
+                patiently(mini, job, lambda: mini.drop(ident, size_of(here)))
+                job.file(ident, "received", output_size=size_of(here))
+                job.update(fetched=job.data["fetched"] + 1)
+                del wanted[ident]
+                write_json(CACHE / "wanted.json", wanted)
+                continue
             job.update(copy_percent=0)
             job.file(ident, "receiving")
             path = patiently(mini, job, lambda: mini.fetch(
@@ -660,40 +704,94 @@ def run_job(options):
                 lost.add(names[ident])
                 job.update(failed=sorted({*job.data["failed"], *lost}))
             else:
-                fetched[ident] = str(path)
+                fetched[ident] = fetched[usual.get(ident, ident)] = str(path)
                 size = path.stat().st_size
                 job.arrived(ident, "received", size, output_size=size)
                 write_json(CACHE / "fetched.json", fetched)
+                patiently(mini, job, lambda: mini.drop(ident, size))
                 job.update(fetched=job.data["fetched"] + 1)
             del wanted[ident]
             write_json(CACHE / "wanted.json", wanted)
 
+    idle = 0
+    no_room = []          # files that do not fit even with nothing else on the way
+
+    def keep_worker_alive(now):
+        """It leaves when it has nothing to do for long; the mini may also have been restarted."""
+        nonlocal idle
+        idle = 0 if now["running"] else idle + 1
+        if idle == 2:
+            mini.start_worker(options.forgeff, options.quality, options.bits)
+        if idle > 7:
+            raise JobError("worker")
+
+    def unsettled(now):
+        """Sizes of the files on the mini that are still to be converted."""
+        waiting = [i for i in pending if i not in to_send and i not in gone
+                   and i not in no_room and i not in now["done"] and i not in now["failed"]]
+        return [size_of(sources.get(i)) for i in waiting]
+
+    def fits(ident, now):
+        """Room for the copy and its result, and for the results still to come."""
+        return size_of(sources[ident]) * 2 + sum(unsettled(now)) + ROOM <= now["free"]
+
     if pending:
         mini.start_worker(options.forgeff, options.quality, options.bits)
-        send(mini, job, [(sources[i], i) for i in to_send], refresh)
+    if to_send:
+        job.update(phase="copying")
+        try:
+            stuck_since = None
+            now = patiently(mini, job, refresh)
+            while to_send:
+                ident = to_send[0]
+                if fits(ident, now):
+                    stuck_since = None
+                    job.update(making_room=False)
+                    send(mini, job, sources[ident], ident, refresh)
+                    to_send.pop(0)
+                    now = patiently(mini, job, refresh)
+                    if not now["running"]:
+                        mini.start_worker(options.forgeff, options.quality, options.bits)
+                    continue
+                # Full: bring results home, which deletes them there, and let the rest finish.
+                job.update(making_room=True)
+                if any(i in now["done"] for i in wanted):
+                    bring_back(now)
+                    stuck_since = None
+                elif unsettled(now):
+                    keep_worker_alive(now)
+                    stuck_since = None
+                else:         # nothing left to free; the disk may take a moment to notice
+                    stuck_since = stuck_since or time.time()
+                    if time.time() - stuck_since > GRACE:
+                        no_room.append(to_send.pop(0))
+                        stuck_since = None
+                        continue
+                time.sleep(POLL)
+                now = patiently(mini, job, refresh)
+        finally:
+            job.update(making_room=False)
+            mini.worker("eof")    # whatever arrived gets converted, then the worker exits
 
     job.update(phase="converting")
     idle = 0
     while True:
         now = patiently(mini, job, refresh)
         bring_back(now)
-        settled = {i for i in pending if i in now["done"] or i in now["failed"] or i in gone}
-        if settled == pending:
+        if all(i in now["done"] or i in now["failed"] or i in gone or i in no_room for i in pending):
             for ident in list(wanted):
-                if ident not in now["done"]:      # failed: nothing will come of it
-                    del wanted[ident]
+                if ident not in now["done"] and ident not in no_room:
+                    del wanted[ident]             # failed: nothing will come of it
             write_json(CACHE / "wanted.json", wanted)
+            if no_room:
+                raise JobError("space", ", ".join(names[i] for i in no_room))
             return finish(job)
-        idle = 0 if now["running"] else idle + 1
-        if idle == 2:                             # the mini may have been restarted
-            mini.start_worker(options.forgeff, options.quality, options.bits)
-        if idle > 7:
-            raise JobError("worker")
+        keep_worker_alive(now)
         time.sleep(POLL)
 
 
-def send(mini, job, clips, refresh):
-    """Copy the clips over while the worker is already converting the first ones."""
+def send(mini, job, path, ident, refresh):
+    """Copy one file over, while the worker goes on converting the earlier ones."""
     stop = threading.Event()
 
     def watch():
@@ -701,24 +799,20 @@ def send(mini, job, clips, refresh):
             try:
                 refresh()
             except (JobError, OSError):
-                pass      # the copy loop deals with a lost connection
+                pass      # the copy deals with a lost connection
 
-    job.update(phase="copying")
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     try:
-        for path, ident in clips:
-            job.update(copy_percent=0)
-            job.file(ident, "sending")
-            patiently(mini, job, lambda: mini.copy(
-                path, plain_name(path), ident, path.stat().st_size,
-                job.transfer(ident, "sending")))
-            job.arrived(ident, "queued", size_of(path))
-            job.update(sent=job.data["sent"] + 1)
+        job.update(copy_percent=0)
+        job.file(ident, "sending")
+        patiently(mini, job, lambda: mini.copy(
+            path, plain_name(path), ident, path.stat().st_size, job.transfer(ident, "sending")))
+        job.arrived(ident, "queued", size_of(path))
+        job.update(sent=job.data["sent"] + 1)
     finally:
         stop.set()
         watcher.join()
-        mini.worker("eof")    # whatever arrived gets converted, then the worker exits
 
 
 def finish(job):

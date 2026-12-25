@@ -87,6 +87,7 @@ BarWidget {
   function headline() {
     if (!job) return ""
     if (waiting) return strings.t("phase.waiting")
+    if (active && job.making_room === true) return strings.t("phase.making-room")
     if (job.phase === "done" && !job.total && !job.fetched) return strings.t("phase.nothing")
     return job.phase === "error" ? strings.t("error." + job.error) : strings.t("phase." + job.phase)
   }

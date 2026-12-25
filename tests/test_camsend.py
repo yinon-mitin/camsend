@@ -141,6 +141,7 @@ class CamSendTest(unittest.TestCase):
             CAMSEND_IDLE="20",
             CAMSEND_KILL_WAIT="1",
             CAMSEND_STOP_WAIT="10",
+            CAMSEND_ROOM="0",
             FAKE_CONNECTED=str(self.connected),
             FAKE_MINI_HOME=str(self.mini),
             FAKE_LOG=str(self.log),
@@ -234,7 +235,11 @@ class CamSendTest(unittest.TestCase):
         return [int(p) for p in pid_file.read_text().split()]
 
     def outputs(self):
-        return sorted(p.name for p in self.dest.glob("*.mp4"))
+        """Converted videos wherever they are: the mini hands them over and deletes its own."""
+        return sorted({p.name for folder in (self.dest, self.home) for p in folder.glob("*.mp4")})
+
+    def result(self, name):
+        return next(f / name for f in (self.home, self.dest) if (f / name).exists())
 
     def encoded(self):
         return len(self.log.read_text().splitlines()) if self.log.exists() else 0
@@ -279,7 +284,7 @@ class CamSendTest(unittest.TestCase):
         folder.mkdir(parents=True)
         (folder / "A_1.MP4.part").write_bytes(clip.read_bytes()[:700])
         self.assertEqual(self.run_job()["converted"], 1)
-        self.assertEqual((self.dest / "A_1.mp4").read_bytes(), clip.read_bytes())
+        self.assertEqual(self.result("A_1.mp4").read_bytes(), clip.read_bytes())
 
     def test_unsafe_file_name_is_skipped_not_executed(self):
         self.clip("A_1.MP4")
@@ -385,7 +390,7 @@ class CamSendTest(unittest.TestCase):
         self.clip("C0001.MP4", payload="another clip entirely", mtime=1_700_000_500)
         job = self.run_job()
         self.assertEqual((job["phase"], job["failed"]), ("done", []), job)
-        texts = sorted((self.dest / name).read_text().split("\n", 1)[1] for name in self.outputs())
+        texts = sorted(self.result(name).read_text().split("\n", 1)[1] for name in self.outputs())
         self.assertEqual(texts, ["another clip entirely", "first"])
 
     # audit 2: equal name and size is not the same clip
@@ -397,7 +402,7 @@ class CamSendTest(unittest.TestCase):
         self.assertEqual(json.loads(self.camsend("status").stdout)["new"], 1)
         self.assertEqual(self.run_job()["converted"], 1)
         self.assertEqual(self.outputs(), ["C0001.mp4", "C0001_2.mp4"])
-        self.assertIn("aaaa", (self.dest / "C0001.mp4").read_text())
+        self.assertIn("aaaa", self.result("C0001.mp4").read_text())
 
     def test_02_content_alone_tells_clips_apart(self):
         self.clip("C0001.MP4", payload="aaaa")
@@ -630,7 +635,7 @@ class CamSendTest(unittest.TestCase):
     def test_15_shooting_time_survives(self):
         self.clip("A_1.MP4", mtime=1_600_000_000)
         self.run_job()
-        self.assertEqual(int((self.dest / "A_1.mp4").stat().st_mtime), 1_600_000_000)
+        self.assertEqual(int(self.result("A_1.mp4").stat().st_mtime), 1_600_000_000)
 
     def test_16_every_text_in_the_widget_is_plain(self):
         source = (PLUGIN / "BarWidget.qml").read_text()
@@ -769,7 +774,7 @@ class CamSendTest(unittest.TestCase):
         job = self.run_job()
         self.assertEqual((job["phase"], job["fetched"]), ("done", 2), job)
         self.assertEqual(self.local(), ["A_1.mp4", "A_2.mp4"])
-        self.assertEqual((self.home / "A_1.mp4").read_bytes(), (self.dest / "A_1.mp4").read_bytes())
+        self.assertEqual((self.home / "A_1.mp4").read_bytes(), (self.card / "A_1.MP4").read_bytes())
         self.assertEqual(int((self.home / "A_1.mp4").stat().st_mtime), 1_600_000_000)
 
     def test_30_an_existing_local_file_is_never_overwritten(self):
@@ -858,7 +863,8 @@ class CamSendTest(unittest.TestCase):
         self.assertEqual(self.local(), ["Привет $(touch pwned) 'x'.mp4"])
         self.assertEqual(video.read_bytes(), before)
         self.assertEqual(list(self.tmp.rglob("pwned")), [])
-        self.assertRegex(self.outputs()[0], r"^[A-Za-z0-9][A-Za-z0-9._-]*\.mp4$")
+        on_the_mini = (self.jobs / "ledger.tsv").read_text().split("\t")[2]
+        self.assertRegex(on_the_mini, r"^[A-Za-z0-9][A-Za-z0-9._-]*\.mp4$")
 
     def test_40_start_passes_relative_files_on(self):
         video = self.webm("My talk.webm")
@@ -872,7 +878,9 @@ class CamSendTest(unittest.TestCase):
         self.camsend("run", str(video))
         (self.home / "talk.mp4").unlink()
         self.camsend("run", str(video))
-        self.assertEqual((self.local(), self.encoded()), (["talk.mp4"], 1))
+        self.assertEqual((self.local(), self.encoded()), (["talk.mp4"], 2))
+        self.camsend("run", str(video))            # and that one counts from now on
+        self.assertEqual((self.job()["already"], self.encoded()), ([str(video)], 2))
 
     def test_40_other_files_are_skipped(self):
         notes = self.tmp / "notes.txt"
@@ -1079,6 +1087,116 @@ class CamSendTest(unittest.TestCase):
 
     def test_81_widget_takes_the_files(self):
         self.assertIn("function convert(request: string): void", (PLUGIN / "BarWidget.qml").read_text())
+
+    # results are handed over: checked here, then deleted on the mini
+
+    def on_mini(self):
+        return sorted(p.name for p in self.dest.glob("*") if p.is_file())
+
+    def test_90_result_is_deleted_on_the_mini_once_it_is_here(self):
+        clip = self.clip("A_1.MP4")
+        self.run_job()
+        self.assertEqual((self.on_mini(), self.local()), ([], ["A_1.mp4"]))
+        self.assertEqual((self.home / "A_1.mp4").read_bytes(), clip.read_bytes())
+        self.assertEqual(self.run_job()["total"], 0)       # still known as done
+
+    def corrupting_rsync(self, times):
+        real, left = shutil.which("rsync"), self.tmp / "corrupt"
+        left.write_text("x\n" * times)
+        self.script("rsync", f"""#!/bin/bash
+if [[ $* == *--server* ]]; then exec {real} "$@"; fi
+{real} "$@" || exit
+if [[ ${{@: -2:1}} == mini:* && -s {left} ]]; then
+  sed -i 1d {left}; printf X | dd of="${{@: -1}}" conv=notrunc status=none
+fi
+""")
+
+    def test_91_damaged_copy_is_noticed_and_fetched_again(self):
+        clip = self.clip("A_1.MP4")
+        self.corrupting_rsync(1)
+        job = self.run_job()
+        self.assertEqual((job["phase"], job["fetched"]), ("done", 1), job)
+        self.assertEqual((self.home / "A_1.mp4").read_bytes(), clip.read_bytes())
+
+    def test_91_result_stays_on_the_mini_if_it_cannot_be_verified(self):
+        self.clip("A_1.MP4")
+        self.corrupting_rsync(1000)
+        job = self.run_job()
+        self.assertEqual((job["phase"], job["error"]), ("error", "fetch"), job)
+        self.assertEqual((self.on_mini(), self.local()), (["A_1.mp4"], []))
+
+    def test_92_drop_deletes_only_the_file_it_was_told_about(self):
+        self.worker("prepare")
+        clip_id = "1-1-000000000abc"
+        ledger, video = self.jobs / "ledger.tsv", self.dest / "a.mp4"
+        video.write_text("12345")
+        (self.mini / "b.mp4").write_text("12345")
+        ledger.write_text(f"{clip_id}\ta.MP4\ta.mp4\t5\n")
+        self.assertNotEqual(self.worker("drop", clip_id, "4").returncode, 0)       # it changed
+        self.assertNotEqual(self.worker("drop", "2-2-000000000abc", "5").returncode, 0)
+        self.assertTrue(video.exists())
+        self.assertEqual(self.worker("drop", clip_id, "5").returncode, 0)
+        self.assertFalse(video.exists())
+        self.assertEqual(self.worker("drop", clip_id, "5").returncode, 0)          # already gone
+        ledger.write_text(f"{clip_id}\ta.MP4\t../b.mp4\t5\n")
+        self.assertNotEqual(self.worker("drop", clip_id, "5").returncode, 0)
+        self.assertTrue((self.mini / "b.mp4").exists())
+
+    def test_92_interrupted_between_receiving_and_deleting(self):
+        clip = self.clip("A_1.MP4")
+        ident = load_module().clip_id(clip)
+        self.options += ["--fetch-to="]
+        self.run_job()
+        self.home.mkdir()
+        shutil.copy2(self.dest / "A_1.mp4", self.home / "A_1.mp4")
+        (self.cache / "wanted.json").write_text(json.dumps({ident: str(clip)}))
+        (self.cache / "fetched.json").write_text(json.dumps({ident: str(self.home / "A_1.mp4")}))
+        self.options += [f"--fetch-to={self.home}"]
+        self.assertEqual(self.run_job()["phase"], "done")
+        self.assertEqual((self.on_mini(), self.local()), ([], ["A_1.mp4"]))
+
+    # more video than the mini has room for
+
+    def small_disk(self, kib):
+        """df on the mini, for a disk of that size; notes the least room there ever was."""
+        self.lowest = self.tmp / "free.log"
+        self.script("df", f"""#!/bin/bash
+used=$(du -s --apparent-size -B1024 "${{@: -1}}" 2>/dev/null | cut -f1)
+free=$(( {kib} - ${{used:-0}} ))
+echo $free >> {self.lowest}
+echo Filesystem; echo "disk {kib} 0 $free 0% /"
+""")
+
+    def test_93_too_much_for_the_mini_goes_over_in_batches(self):
+        names = [f"A_{n}.MP4" for n in range(6)]
+        for name in names:
+            self.clip(name, payload=os.urandom(75_000).hex())       # about 150 KB
+        self.small_disk(500)
+        job = self.run_job()
+        self.assertEqual((job["phase"], job["converted"], job["fetched"]), ("done", 6, 6), job)
+        self.assertEqual(self.on_mini(), [])
+        for name in names:
+            self.assertEqual((self.home / name.lower().replace("a_", "A_")).read_bytes(),
+                             (self.card / name).read_bytes())
+        self.assertGreaterEqual(min(map(int, self.lowest.read_text().split())), 0)
+
+    def test_93_a_file_that_can_never_fit_does_not_hold_up_the_rest(self):
+        self.clip("A_big.MP4", payload="x" * 400_000)
+        self.clip("B_small.MP4")
+        self.small_disk(300)
+        job = self.run_job(CAMSEND_GRACE="0.3")
+        self.assertEqual((job["phase"], job["error"], job["detail"]), ("error", "space", "A_big.MP4"), job)
+        self.assertEqual(self.local(), ["B_small.mp4"])
+        self.assertEqual(json.loads(self.camsend("status").stdout)["unfinished"], 1)
+        (self.bin / "df").unlink()                 # room was made
+        job = self.run_job()
+        self.assertEqual((job["phase"], self.local()), ("done", ["A_big.mp4", "B_small.mp4"]), job)
+
+    def test_93_all_fits_then_nothing_waits(self):
+        for n in range(3):
+            self.clip(f"A_{n}.MP4")
+        self.small_disk(100_000)
+        self.assertEqual(self.run_job()["phase"], "done")
 
     def test_41_pick_starts_with_the_chosen_files(self):
         video = self.webm("My talk.webm")

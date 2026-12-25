@@ -14,7 +14,7 @@
   "error.connect": "Could not connect to the Mac mini",
   "error.drive": "The destination drive on the Mac mini is not connected",
   "error.busy": "The previous conversion is still stopping. Try again shortly.",
-  "error.space": "Not enough free space on the Mac mini",
+  "error.space": "No room for this on the Mac mini",
   "error.copy": "Copying was interrupted. Start again to resume.",
   "error.card-removed": "The original disappeared during copying",
   "error.worker": "The converter on the Mac mini stopped. See .camsend/worker.log there.",
@@ -55,5 +55,6 @@
   "hint": "Choose videos or a folder: the mini converts them to HEVC and sends them back",
   "button.pick-folder": "Choose folder…",
   "button.again": "Convert again",
-  "speed.average": "%1/s on average"
+  "speed.average": "%1/s on average",
+  "phase.making-room": "The mini is full: bringing results back before sending more"
 }

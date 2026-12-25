@@ -3,6 +3,7 @@
 # into DEST/.camsend/inbox/<clip id>/, and keeps going if the laptop disconnects.
 #
 #   camsend-worker prepare|eof|status|stop DEST
+#   camsend-worker drop DEST ID BYTES
 #   camsend-worker run DEST FORGEFF QUALITY PRESET
 #
 # Liveness is a kernel lock on DEST/.camsend/lock, held on descriptor 9 for as
@@ -237,13 +238,21 @@ case $command in
             wait_for_exit 5
         fi
         rm -f "${jobs_dir:?}/eof" "${jobs_dir:?}/cancel" "${jobs_dir:?}/failed.list"
-        df -Pk "$dest" | awk 'NR == 2 { print $4 }'   # free KiB
+        ;;
+    drop)
+        # The laptop has verified its copy. Only a file the ledger lists, of that size.
+        output=$(awk -F '\t' -v id="$3" '$1 == id { name = $3 } END { print name }' "$ledger")
+        case $output in ''|.*|*/*) echo "no such result: $3" >&2; exit 5 ;; esac
+        [ -e "$dest/$output" ] || exit 0
+        [ -f "$dest/$output" ] && [ "$(wc -c < "$dest/$output" | tr -d ' ')" = "$4" ] || exit 5
+        rm -f -- "${dest:?}/${output:?}" || exit 5
         ;;
     eof)
         touch "$jobs_dir/eof"
         ;;
     status)
         if worker_alive; then printf 'running\t1\n'; else printf 'running\t0\n'; fi
+        df -Pk "$dest" | awk 'NR == 2 { print "free\t" $4 }'      # KiB
         # Queue before ledger: a clip moving between them shows up in one.
         for file in "$inbox"/*/*; do
             case $file in *.part) continue ;; esac

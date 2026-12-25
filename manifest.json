@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "yinon.camsend",
   "name": "CamSend",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "author": "yinon",
   "description": "Converts videos, folders or a camera card to HEVC on the Mac mini and brings them back",
   "kinds": [
