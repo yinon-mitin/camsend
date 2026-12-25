@@ -9,14 +9,57 @@ M4V, 3GP, MKV, WebM, AVI, TS/MTS/M2TS, MPG, FLV and WMV are accepted.
 A file already converted with the same settings is shown as done; Convert again
 makes a new copy.
 
-Open it from the bar icon, or from the Omarchy menu under Trigger. In Files, right-click
-videos or folders and choose Convert on Mac mini.
+Open it from the bar icon, or with `omarchy-shell yinon.camsend toggle`. In Files,
+right-click videos or folders and choose Convert on Mac mini.
 
 The originals are only read. Results arrive in `~/Videos/CamSend`. Once the
 checksum of a result matches here, it is deleted on the mini (with `fetchTo` empty,
 results stay there). If the mini has no room for everything, files go over in batches.
 A video that fails keeps its copy in
 `<destination>/.camsend/failed`.
+
+## Requirements
+
+- Here: Omarchy, `rsync`, `ssh`, and a name for the Mac in `~/.ssh/config`
+- On the Mac (Apple silicon): Homebrew `ffmpeg` and ForgeFF
+
+### ForgeFF compatibility
+
+CamSend converts with the command line tool of
+[ForgeFF](https://github.com/yinon-mitin/ForgeFF), `script/forgeff`. It needs the
+hardware presets `hevc-8bit` and `hevc-10bit` with `--quality`, which are on ForgeFF's
+`main` since commit [`5ba6e9f`](https://github.com/yinon-mitin/ForgeFF/commit/5ba6e9f)
+(25 December 2026). **Release v2.6.15 and older do not have them**, so use a clone. The ForgeFF
+app itself does not have to be installed or running.
+
+| CamSend | ForgeFF |
+|---|---|
+| 1.2.0 and later | `main` from `5ba6e9f`, or any release after v2.6.15 |
+
+## Install
+
+On the Mac:
+
+```bash
+brew install ffmpeg
+git clone https://github.com/yinon-mitin/ForgeFF ~/github/ForgeFF
+```
+
+Elsewhere than `~/github/ForgeFF`? Set `forgeff` (see Settings). On the laptop:
+
+```bash
+omarchy plugin add https://github.com/yinon-mitin/camsend --enable
+~/.config/omarchy/plugins/yinon.camsend/camsend check
+```
+
+`check` tries everything above, the ForgeFF presets included, and names what is missing.
+For the Files menu, once:
+
+```bash
+mkdir -p ~/.local/share/nautilus-python/extensions
+ln -s ~/.config/omarchy/plugins/yinon.camsend/nautilus/mac_mini_convert.py \
+  ~/.local/share/nautilus-python/extensions/
+```
 
 ## Results on an external drive
 
@@ -47,19 +90,6 @@ On battery, closing the lid suspends the laptop; on external power it does not.
 | `keepConnection` | `10m` (idle SSH connection, then the key is asked again) |
 | `source` | the camera card |
 
-## Requirements
-
-- Here: Omarchy, `rsync`, `ssh`, and a name for the Mac in `~/.ssh/config`
-- On the Mac (Apple silicon): Homebrew `ffmpeg`, and
-  [ForgeFF](https://github.com/yinon-mitin/ForgeFF) with the `hevc-8bit` and
-  `hevc-10bit` presets
-
-`~/.config/omarchy/plugins/yinon.camsend/camsend check` tries all of it and names what
-is missing. Files menu, once:
-
-    ln -s ~/.config/omarchy/plugins/yinon.camsend/nautilus/mac_mini_convert.py \
-      ~/.local/share/nautilus-python/extensions/
-
 ## When something changes
 
 Finish or cancel the current job first; run `camsend check` afterwards.
@@ -85,3 +115,7 @@ Nothing is installed on the Mac by hand: the worker script is copied there on ev
 
 To convert a clip again, delete its line in `<destination>/.camsend/ledger.tsv`.
 Logs: `~/.local/state/camsend/camsend.log` here, `.camsend/worker.log` on the mini.
+
+## License
+
+MIT
