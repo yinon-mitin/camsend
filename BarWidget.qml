@@ -56,17 +56,32 @@ BarWidget {
     Quickshell.execDetached(root.command(verb))
     soon.restart()
   }
+  // {"files": [absolute paths]}, from the file manager's menu.
+  function convert(request) {
+    var files = null
+    try { files = JSON.parse(request).files } catch (error) { }
+    if (!Array.isArray(files)) {
+      console.warn("camsend: convert needs {\"files\": [...]}")
+      return
+    }
+    files = files.filter(function(path) { return typeof path === "string" && path.charAt(0) === "/" })
+    if (!files.length) return
+    Quickshell.execDetached(root.command("start").concat(files))
+    soon.restart()
+    popupOpen = true
+  }
   function close() { popupOpen = false }
   function toggle() {
     popupOpen = !popupOpen
     if (popupOpen) refresh()
   }
 
-  // omarchy-shell yinon.camsend toggle|pick
+  // omarchy-shell yinon.camsend toggle|pick|convert '{"files": ["/a.mp4"]}'
   IpcHandler {
     target: "yinon.camsend"
     function toggle(): void { root.toggle() }
     function pick(): void { root.act("pick") }
+    function convert(request: string): void { root.convert(request) }
   }
 
   function headline() {
@@ -130,7 +145,13 @@ BarWidget {
     var text = done + "/" + total
     return speed ? text + "  ·  " + speed : text
   }
-  readonly property string transfer: job && job.transfer_speed ? strings.t("speed").arg(size(job.transfer_speed)) : ""
+  // Live while a file is on its way, the average once it is over.
+  function transfer(way) {
+    var speed = job && job.speeds ? job.speeds[way] : 0
+    if (!speed) return ""
+    var live = active && files.some(function(file) { return file.state === way })
+    return strings.t(live ? "speed" : "speed.average").arg(size(speed))
+  }
 
   function fileResult(file) {
     if (["sending", "converting", "receiving"].indexOf(file.state) >= 0)
@@ -172,7 +193,7 @@ BarWidget {
   }
 
   Timer { id: soon; interval: 700; onTriggered: root.refresh() }
-  Timer { interval: 1500; repeat: true; running: root.active || root.popupOpen; onTriggered: root.refresh() }
+  Timer { interval: root.active && root.popupOpen ? 700 : 1500; repeat: true; running: root.active || root.popupOpen; onTriggered: root.refresh() }
   Component.onCompleted: root.refresh()
 
   WidgetButton {
@@ -282,7 +303,7 @@ BarWidget {
         Stage {
           label: strings.t("stage.sent")
           value: root.progress.sent
-          info: root.job ? root.countAndSpeed(root.job.sent, root.job.total, root.job.phase === "copying" ? root.transfer : "") : ""
+          info: root.job ? root.countAndSpeed(root.job.sent, root.job.total, root.transfer("sending")) : ""
           visible: root.job !== null && root.job.total > 0
         }
         Stage {
@@ -295,7 +316,7 @@ BarWidget {
         Stage {
           label: strings.t("stage.received")
           value: root.progress.received
-          info: root.job ? root.countAndSpeed(root.job.fetched, root.job.to_fetch, root.job.phase === "converting" ? root.transfer : "") : ""
+          info: root.job ? root.countAndSpeed(root.job.fetched, root.job.to_fetch, root.transfer("receiving")) : ""
           visible: root.job !== null && root.job.folder !== "" && root.job.to_fetch > 0
         }
 

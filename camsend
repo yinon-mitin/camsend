@@ -396,7 +396,11 @@ class Job:
                      "skipped": 0, "copy_percent": 0, "current": None, "error": None,
                      "detail": "", "finished_at": None, "started_at": time.time(),
                      "files": [], "progress": progress_of([], True), "folder": "",
-                     "already": [], "speed": 0, "transfer_speed": 0, "eta": None}
+                     "already": [], "speed": 0, "eta": None,
+                     # Bytes a second: live during a transfer, the average after it.
+                     "speeds": {"sending": 0, "receiving": 0}}
+        self.measured = {"sending": [0, 0], "receiving": [0, 0]}      # bytes, seconds
+        self.latest = 0        # speed of the transfer under way, 0 until rsync says
         self.rows = {}         # id -> its entry in data["files"]
         self.pace = None       # (time, bytes converted) the estimate counts from
         self.lock = threading.Lock()
@@ -433,10 +437,27 @@ class Job:
         """A progress callback for one file on its way there or back."""
         def on_percent(percent, speed):
             with self.lock:
-                self.data.update(copy_percent=percent, transfer_speed=speed)
+                self.data["copy_percent"] = percent
+                if speed:
+                    self.latest = speed
+                    self.data["speeds"][state] = speed
                 self.move(ident, state, percent=percent)
                 self.save()
         return on_percent
+
+    def arrived(self, ident, state, size, **changes):
+        """One transfer is over: from here on show the average of all of them."""
+        with self.lock:
+            way = "receiving" if state == "received" else "sending"
+            if self.latest:
+                measured = self.measured[way]
+                measured[0] += size
+                measured[1] += size / self.latest      # rsync ends on its own average
+                if measured[1]:
+                    self.data["speeds"][way] = round(measured[0] / measured[1])
+            self.latest = 0
+            self.move(ident, state, **changes)
+            self.save()
 
     def absorb(self, now):
         """Take over what the mini says about each file, and estimate the time left."""
@@ -629,19 +650,19 @@ def run_job(options):
 
     def bring_back(now):
         for ident in [i for i in wanted if i in now["done"]]:
-            job.update(copy_percent=0, transfer_speed=0)
+            job.update(copy_percent=0)
             job.file(ident, "receiving")
             path = patiently(mini, job, lambda: mini.fetch(
                 now["done"][ident], ident, folder, Path(names[ident]).stem,
                 job.transfer(ident, "receiving")))
-            job.update(transfer_speed=0)
             if path is None:
                 job.file(ident, "failed")
                 lost.add(names[ident])
                 job.update(failed=sorted({*job.data["failed"], *lost}))
             else:
                 fetched[ident] = str(path)
-                job.file(ident, "received", output_size=path.stat().st_size)
+                size = path.stat().st_size
+                job.arrived(ident, "received", size, output_size=size)
                 write_json(CACHE / "fetched.json", fetched)
                 job.update(fetched=job.data["fetched"] + 1)
             del wanted[ident]
@@ -687,13 +708,13 @@ def send(mini, job, clips, refresh):
     watcher.start()
     try:
         for path, ident in clips:
-            job.update(copy_percent=0, transfer_speed=0)
+            job.update(copy_percent=0)
             job.file(ident, "sending")
             patiently(mini, job, lambda: mini.copy(
                 path, plain_name(path), ident, path.stat().st_size,
                 job.transfer(ident, "sending")))
-            job.file(ident, "queued")
-            job.update(sent=job.data["sent"] + 1, transfer_speed=0)
+            job.arrived(ident, "queued", size_of(path))
+            job.update(sent=job.data["sent"] + 1)
     finally:
         stop.set()
         watcher.join()
@@ -701,7 +722,7 @@ def send(mini, job, clips, refresh):
 
 
 def finish(job):
-    job.update(phase="done", current=None, eta=None, speed=0, transfer_speed=0,
+    job.update(phase="done", current=None, eta=None, speed=0,
                finished_at=time.time())
     text = f"Конвертировано: {job.data['converted']} из {job.data['total']}"
     if not job.data["total"] and not job.data["fetched"]:

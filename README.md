@@ -9,7 +9,8 @@ M4V, 3GP, MKV, WebM, AVI, TS/MTS/M2TS, MPG, FLV and WMV are accepted.
 A file already converted with the same settings is shown as done; Convert again
 makes a new copy.
 
-Open it from the bar icon, or from the Omarchy menu under Trigger.
+Open it from the bar icon, or from the Omarchy menu under Trigger. In Files, right-click
+videos or folders and choose Convert on Mac mini.
 
 The originals are only read. Results arrive in `~/Videos/CamSend`, and a copy
 stays in the destination folder on the mini. A video that fails keeps its copy in
@@ -40,6 +41,8 @@ On battery, closing the lid suspends the laptop; on external power it does not.
 
 - `camsend`: the laptop side (`camsend --help`; `camsend start FILE...` in a terminal)
 - `mini/camsend-worker`: copied to the mini on every run
+- `nautilus/mac_mini_convert.py`: the Files menu, linked from
+  `~/.local/share/nautilus-python/extensions/`
 - `tests/`: `python3 -m unittest discover -s tests`
 
 To convert a clip again, delete its line in `<destination>/.camsend/ledger.tsv`.

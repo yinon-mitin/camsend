@@ -54,5 +54,6 @@
   "phase.nothing": "These videos are already converted, nothing new",
   "hint": "Choose videos or a folder: the mini converts them to HEVC and sends them back",
   "button.pick-folder": "Choose folder…",
-  "button.again": "Convert again"
+  "button.again": "Convert again",
+  "speed.average": "%1/s on average"
 }

@@ -981,6 +981,105 @@ class CamSendTest(unittest.TestCase):
         job = self.job()
         self.assertEqual((job["converted"], job["failed"]), (len(names), []), job)
 
+    # speeds, both ways
+
+    def test_80_both_speeds_stay_after_the_transfer(self):
+        real = shutil.which("rsync")
+        self.script("rsync", f'#!/bin/bash\n[[ $* == *--server* ]] && exec {real} "$@"\n{real} "$@" > /dev/null\nrc=$?\n'
+                    'speed=40.00MB/s; [[ ${@: -2:1} == mini:* ]] && speed=10.00MB/s\n'
+                    'echo "  2,000 100% $speed 0:00:01"\nexit $rc\n')
+        self.clip("A_1.MP4")
+        self.clip("A_2.MP4")
+        self.assertEqual(self.run_job()["speeds"], {"sending": 40_000_000, "receiving": 10_000_000})
+
+    def test_80_average_counts_big_files_for_more(self):
+        module = load_module()
+        module.STATE = self.tmp
+        job = module.Job()
+        job.set_files([("a", "a", 300, "waiting"), ("b", "b", 100, "waiting"), ("c", "c", 9, "waiting")])
+        job.transfer("a", "sending")(100, 100)
+        job.arrived("a", "queued", 300)            # 3 s
+        self.assertEqual(job.data["speeds"]["sending"], 100)
+        job.transfer("b", "sending")(50, 0)        # no reading yet: keep showing the last one
+        self.assertEqual(job.data["speeds"]["sending"], 100)
+        job.transfer("b", "sending")(100, 20)      # live
+        self.assertEqual(job.data["speeds"]["sending"], 20)
+        job.arrived("b", "queued", 100)            # 5 s
+        self.assertEqual(job.data["speeds"]["sending"], 50)
+        job.arrived("c", "queued", 9)              # was there already, nothing measured
+        self.assertEqual(job.data["speeds"]["sending"], 50)
+
+    # the file manager's context menu
+
+    def nautilus(self):
+        """The extension, with just enough of Nautilus around it."""
+        import types
+        launched = []
+        gi = types.ModuleType("gi")
+        gi.require_version = lambda *a: None
+        repository = types.ModuleType("gi.repository")
+
+        class Item:
+            def __init__(self, name, label, icon=None):
+                self.label = label
+
+            def connect(self, _signal, callback, *args):
+                self.activate = lambda: callback(self, *args)
+
+        repository.GObject = types.SimpleNamespace(GObject=type("GObject", (), {}))
+        repository.Nautilus = types.SimpleNamespace(
+            MenuProvider=type("MenuProvider", (), {}), MenuItem=Item)
+        repository.Gio = types.SimpleNamespace(
+            Subprocess=types.SimpleNamespace(new=lambda argv, flags: launched.append(argv)),
+            SubprocessFlags=types.SimpleNamespace(NONE=0))
+        saved = {k: sys.modules.get(k) for k in ("gi", "gi.repository")}
+        sys.modules.update({"gi": gi, "gi.repository": repository})
+        try:
+            path = PLUGIN / "nautilus/mac_mini_convert.py"
+            loader = importlib.machinery.SourceFileLoader("mac_mini_convert", str(path))
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+            loader.exec_module(module)
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    del sys.modules[name]
+                else:
+                    sys.modules[name] = value
+        return module, launched
+
+    @staticmethod
+    def selected(path, mime="", folder=False):
+        import types
+        location = types.SimpleNamespace(get_path=lambda: path)
+        return types.SimpleNamespace(is_directory=lambda: folder, get_mime_type=lambda: mime,
+                                     get_location=lambda: location)
+
+    def test_81_menu_sends_videos_and_folders_as_one_argument(self):
+        module, launched = self.nautilus()
+        paths = ["/v/a $(x) 'q' \"w\".webm", "/v/trip"]
+        items = module.ConvertOnMacMini().get_file_items([
+            self.selected(paths[0], "video/webm"), self.selected("/v/notes.txt", "text/plain"),
+            self.selected(paths[1], "inode/directory", folder=True)])
+        self.assertEqual(len(items), 1)
+        items[0].activate()
+        self.assertEqual(launched[0][:3], ["omarchy-shell", "yinon.camsend", "convert"])
+        # An object: `qs ipc` takes an argument in [brackets] apart.
+        self.assertEqual(json.loads(launched[0][3]), {"files": paths})
+        self.assertEqual(len(launched[0]), 4)
+
+    def test_81_menu_is_absent_without_videos(self):
+        module, _ = self.nautilus()
+        menu = module.ConvertOnMacMini()
+        self.assertEqual(menu.get_file_items([self.selected("/v/notes.txt", "text/plain")]), [])
+        self.assertEqual(menu.get_file_items([self.selected(None, "video/mp4")]), [])   # not on disk
+
+    def test_81_menu_knows_every_format(self):
+        module, _ = self.nautilus()
+        self.assertEqual(set(module.VIDEO), set(load_module().VIDEO))
+
+    def test_81_widget_takes_the_files(self):
+        self.assertIn("function convert(request: string): void", (PLUGIN / "BarWidget.qml").read_text())
+
     def test_41_pick_starts_with_the_chosen_files(self):
         video = self.webm("My talk.webm")
         picker = self.script("picker", f'#!/bin/bash\necho "{video}"\n')
