@@ -3,6 +3,7 @@
 # into DEST/.camsend/inbox/<clip id>/, and keeps going if the laptop disconnects.
 #
 #   camsend-worker prepare|eof|status|stop DEST
+#   camsend-worker check DEST FORGEFF PRESET
 #   camsend-worker drop DEST ID BYTES
 #   camsend-worker run DEST FORGEFF QUALITY PRESET
 #
@@ -238,6 +239,30 @@ case $command in
             wait_for_exit 5
         fi
         rm -f "${jobs_dir:?}/eof" "${jobs_dir:?}/cancel" "${jobs_dir:?}/failed.list"
+        ;;
+    check)
+        # One line per requirement: ok or bad, a tab, what it is. Changes nothing.
+        say() { if [ "$1" -eq 0 ]; then printf 'ok\t%s\n' "$2"; else printf 'bad\t%s\n' "$2"; fi; }
+        for tool in perl rsync shasum awk od ffprobe; do
+            command -v "$tool" >/dev/null
+            say $? "$tool"
+        done
+        encoder_binary=${FORGEFF_FFMPEG_BINARY:-/opt/homebrew/bin/ffmpeg}     # ForgeFF's own default
+        "$encoder_binary" -hide_banner -encoders 2>/dev/null | grep hevc_videotoolbox >/dev/null
+        say $? "hardware HEVC encoder in $encoder_binary"
+        [ -x "$3" ]
+        say $? "ForgeFF at $3"
+        "$3" --help 2>/dev/null | grep -e "$4" >/dev/null
+        say $? "ForgeFF knows the preset $4"
+        if drive_missing; then
+            say 1 "the drive for $dest is not connected"
+        else
+            existing=$dest
+            while [ ! -e "$existing" ]; do existing=$(dirname "$existing"); done
+            free=$(df -Pk "$existing" | awk 'NR == 2 { printf "%d", $4 * 1024 / 1000000000 }')
+            test -w "$existing"
+            say $? "$dest, $free GB free"
+        fi
         ;;
     drop)
         # The laptop has verified its copy. Only a file the ledger lists, of that size.

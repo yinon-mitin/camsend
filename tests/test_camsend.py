@@ -142,6 +142,8 @@ class CamSendTest(unittest.TestCase):
             CAMSEND_KILL_WAIT="1",
             CAMSEND_STOP_WAIT="10",
             CAMSEND_ROOM="0",
+            CAMSEND_CONFIG=str(self.tmp / "shell.json"),
+            CAMSEND_DRIVES=str(self.tmp / "drives"),
             FAKE_CONNECTED=str(self.connected),
             FAKE_MINI_HOME=str(self.mini),
             FAKE_LOG=str(self.log),
@@ -1197,6 +1199,166 @@ echo Filesystem; echo "disk {kib} 0 $free 0% /"
             self.clip(f"A_{n}.MP4")
         self.small_disk(100_000)
         self.assertEqual(self.run_job()["phase"], "done")
+
+    # results straight onto an external drive
+
+    def with_drives(self):
+        module = load_module()
+        module.DRIVES = [self.tmp / "drives"]
+        return module
+
+    def test_95_drive_that_is_not_mounted_is_never_written_to(self):
+        self.clip("A_1.MP4")
+        folder = self.tmp / "drives/SSD/Video"
+        self.options += [f"--fetch-to={folder}"]
+        job = self.run_job()
+        self.assertEqual((job["phase"], job["error"], job["detail"]), ("error", "target-drive", "SSD"), job)
+        self.assertFalse((self.tmp / "drives").exists())
+        self.assertFalse(self.log.exists())             # said at once, not after the conversion
+        target = json.loads(self.camsend("status").stdout)["target"]
+        self.assertEqual((target["path"], target["offline"]), (str(folder), True))
+
+    def test_95_mounted_drive_is_not_offline(self):
+        from unittest import mock
+        module, drives = self.with_drives(), self.tmp / "drives"
+        with mock.patch.object(module.os.path, "ismount", lambda p: Path(p) == drives / "SSD"):
+            self.assertEqual(module.offline(drives / "SSD/Video"), "")
+            self.assertEqual(module.offline(drives / "SSD"), "")
+            self.assertEqual(module.offline(drives / "Other/Video"), "Other")
+        with mock.patch.object(module.os.path, "ismount", lambda p: Path(p) == drives):
+            self.assertEqual(module.offline(drives / "SSD/Video"), "")      # /mnt itself
+        self.assertEqual(module.offline(self.home), "")
+
+    def test_95_result_on_an_unplugged_drive_is_not_converted_again(self):
+        module = self.with_drives()
+        video = self.webm("talk.webm")
+        options = type("O", (), {"again": "", "bits": 8, "quality": 60})
+        there = {"id": str(self.tmp / "drives/SSD/talk.mp4")}
+        self.assertEqual(module.renew(options, {"id": video}, there), ({"id": video}, {}))
+        here = {"id": str(self.home / "talk.mp4")}
+        self.assertNotIn("id", module.renew(options, {"id": video}, here)[0])
+
+    def test_95_drive_pulled_out_during_a_transfer(self):
+        from unittest import mock
+        module, folder = self.with_drives(), self.tmp / "drives/SSD"
+        module.STATE = self.tmp
+        mini = module.Mini("mini", "/x")
+        mini.run = lambda line, **kw: subprocess.CompletedProcess([], 0, "5\n", "")
+        present = [True]
+
+        def pulled(*args):
+            shutil.rmtree(folder)
+            present[0] = False
+            return ""
+
+        mini.rsync = pulled
+        with mock.patch.object(module.os.path, "ismount", lambda p: present[0]):
+            with self.assertRaises(module.JobError) as caught:
+                mini.fetch("a.mp4", "1-1-000000000abc", folder, "a", None)
+        self.assertEqual((caught.exception.code, caught.exception.detail), ("target-drive", "SSD"))
+
+    def test_95_names_a_windows_filesystem_refuses(self):
+        module = load_module()
+        self.assertEqual(module.portable_name('a: "b" <c>|d?*\\e. '), "a_ _b_ _c__d___e")
+        self.assertEqual(module.portable_name("Моё видео 1"), "Моё видео 1")
+        self.assertEqual(module.portable_name("..."), "video")
+
+    def test_95_too_large_for_fat32(self):
+        module = load_module()
+        module.STATE = self.tmp
+        module.filesystem = lambda path: "vfat"
+        mini = module.Mini("mini", "/x")
+        mini.run = lambda line, **kw: subprocess.CompletedProcess([], 0, f"{2**32}\n", "")
+        with self.assertRaises(module.JobError) as caught:
+            mini.fetch("a.mp4", "1-1-000000000abc", self.tmp, "a", None)
+        self.assertEqual(caught.exception.code, "fat")
+
+    def test_95_choosing_the_folder_prints_it(self):
+        folder = self.tmp / "Chosen one"
+        folder.mkdir()
+        picker = self.script("picker", f'#!/bin/bash\necho "$*" > {self.tmp}/asked\necho "{folder}"\n')
+        result = self.camsend("pick-target", CAMSEND_PICKER=str(picker))
+        self.assertEqual(result.stdout.strip(), str(folder))
+        self.assertIn("--directory", (self.tmp / "asked").read_text())
+        self.assertIsNone(self.phase())
+        self.assertEqual(self.camsend("pick-target", CAMSEND_PICKER="false").stdout, "")
+
+    # one place for the settings, and a way to check them
+
+    def test_96_settings_come_from_the_shell_configuration(self):
+        (self.tmp / "shell.json").write_text(json.dumps({"bar": {"layout": {"right": [
+            {"id": "other", "fetchTo": "/wrong"},
+            {"id": "yinon.camsend", "fetchTo": str(self.tmp / "From config"), "bits": 10}]}}}))
+        del self.options[self.options.index("--fetch-to"):]
+        self.clip("A_1.MP4")
+        self.assertEqual(self.run_job()["phase"], "done")
+        self.assertTrue((self.tmp / "From config/A_1.mp4").exists())
+        self.assertIn("--preset hevc-10bit", self.log.read_text())
+        self.options += [f"--fetch-to={self.home}"]                     # the command line wins
+        self.assertEqual(json.loads(self.camsend("status").stdout)["target"]["path"], str(self.home))
+
+    def test_96_empty_fetch_to_leaves_results_on_the_mini(self):
+        (self.tmp / "shell.json").write_text(json.dumps([{"id": "yinon.camsend", "fetchTo": ""}]))
+        del self.options[self.options.index("--fetch-to"):]
+        self.clip("A_1.MP4")
+        self.run_job()
+        self.assertEqual(self.on_mini(), ["A_1.mp4"])
+
+    def test_96_damaged_shell_configuration_is_ignored(self):
+        (self.tmp / "shell.json").write_text("{ nonsense")
+        self.assertEqual(self.camsend("status").returncode, 0)
+
+    def fake_ffmpeg(self):
+        self.script("ffmpeg", "#!/bin/bash\necho ' V....D hevc_videotoolbox  VideoToolbox H.265'\n")
+        self.script("forgeff", "#!/bin/bash\necho 'hevc-8bit or hevc-10bit'\n")
+        return {"FORGEFF_FFMPEG_BINARY": str(self.bin / "ffmpeg")}
+
+    def test_97_check_passes_when_all_is_in_place(self):
+        result = self.camsend("check", **self.fake_ffmpeg())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("FAIL", result.stdout)
+        self.assertFalse(self.home.exists())               # looks, changes nothing
+
+    def test_97_check_names_everything_that_is_wrong(self):
+        self.fake_ffmpeg()
+        self.script("forgeff", "#!/bin/bash\necho 'telegram only'\n")
+        self.options += ["--fetch-to", str(self.tmp / "drives/SSD"), "--dest", "/Volumes/NoSuchDrive/x"]
+        result = self.camsend("check", FORGEFF_FFMPEG_BINARY="/nowhere/ffmpeg")
+        self.assertEqual(result.returncode, 1)
+        bad = [line for line in result.stdout.splitlines() if line.startswith("FAIL")]
+        for word in ("SSD", "NoSuchDrive", "hevc-8bit", "/nowhere/ffmpeg"):
+            self.assertTrue(any(word in line for line in bad), (word, result.stdout))
+
+    def test_97_check_without_a_connection(self):
+        self.connected.unlink()
+        result = self.camsend("check")
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(result.stdout, r"FAIL.*mini")
+
+    def test_98_notifications_follow_the_omarchy_language(self):
+        told = self.tmp / "told"
+        notify = self.script("notify", f'#!/bin/bash\necho "$*" >> "{told}"\n')
+        self.clip("A_1.MP4")
+        language = self.tmp / "language"
+        for code, word in (("ru", "Конвертировано"), ("en", "Converted"), ("xx", "Converted")):
+            language.write_text(code + "\n")
+            told.unlink(missing_ok=True)
+            self.camsend("run", str(self.webm(f"{code}.webm")), CAMSEND_NOTIFY=str(notify),
+                         CAMSEND_LANGUAGE=str(language))
+            self.assertIn(word, told.read_text())
+
+    def test_98_nothing_personal_among_the_defaults(self):
+        for path in ("camsend", "BarWidget.qml", "mini/camsend-worker", "nautilus/mac_mini_convert.py"):
+            self.assertNotRegex((PLUGIN / path).read_text(), r"MEDIA_4TB|/home/|/Users/(?!Shared)")
+
+    def test_99_worker_leaves_when_everything_was_already_over_there(self):
+        clip = self.clip("A_1.MP4")
+        folder = self.jobs / "inbox" / load_module().clip_id(clip)
+        folder.mkdir(parents=True)
+        shutil.copy2(clip, folder / clip.name)
+        self.assertEqual(self.run_job()["phase"], "done")
+        self.wait_for(lambda: "running\t0" in self.worker("status").stdout,
+                      "the worker is still waiting for more", 5)
 
     def test_41_pick_starts_with_the_chosen_files(self):
         video = self.webm("My talk.webm")

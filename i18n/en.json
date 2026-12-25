@@ -31,7 +31,7 @@
   "button.resume": "Continue",
   "error.no-video": "No videos among what you chose",
   "error.fetch": "Could not bring a video back from the Mac mini. Start again to resume.",
-  "error.local-space": "Not enough free space on this laptop. The videos are still on the Mac mini.",
+  "error.local-space": "Not enough free space in the results folder. The videos are still on the Mac mini.",
   "state.waiting": "waiting",
   "state.sending": "sending",
   "state.queued": "queued",
@@ -56,5 +56,15 @@
   "button.pick-folder": "Choose folder…",
   "button.again": "Convert again",
   "speed.average": "%1/s on average",
-  "phase.making-room": "The mini is full: bringing results back before sending more"
+  "phase.making-room": "The mini is full: bringing results back before sending more",
+  "target": "Results go to %1 (%2 free)",
+  "target.offline": "Drive not connected: %1",
+  "button.pick-target": "Save to…",
+  "error.target-drive": "The drive for the results is not connected. Plug it in and start again; finished videos are safe on the mini.",
+  "error.fat": "The result is over 4 GB and this drive is FAT32. Use a drive with exFAT; the video is still on the mini.",
+  "notify.lost": "Lost the Mac mini. Open CamSend and press Connect",
+  "notify.failed": "The job stopped with an error",
+  "notify.busy": "Another job is running. Wait for it or cancel it.",
+  "notify.done": "Converted: %1 of %2",
+  "notify.received": "received: %1"
 }

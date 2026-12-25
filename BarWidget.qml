@@ -15,6 +15,7 @@ BarWidget {
 
   property var card: null
   property var job: null
+  property var target: null
   property int newClips: 0
   property int unfinished: 0
   property bool popupOpen: false
@@ -38,17 +39,22 @@ BarWidget {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  // Only the settings present in shell.json; camsend holds the defaults.
-  function command(verb) {
-    var args = [root.script]
-    var names = { host: "host", destination: "dest", forgeff: "forgeff", quality: "quality",
-                  source: "source", keepConnection: "keep", fetchTo: "fetch-to", bits: "bits" }
-    for (var name in names) {
-      var value = root.setting(name, "")
-      if (value !== "") args.push("--" + names[name] + "=" + value)
-    }
-    args.push(verb)
-    return args
+  // camsend reads the settings in shell.json itself, so a terminal sees the same ones.
+  function command(verb) { return [root.script, verb] }
+
+  function saveTarget(folder) {
+    if (folder.charAt(0) !== "/") return
+    var entry = { id: root.moduleName }
+    for (var key in root.settings) if (key !== "id") entry[key] = root.settings[key]
+    entry.fetchTo = folder
+    root.settings = entry
+    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
+      root.bar.shell.updateEntryInline(root.moduleName, entry)
+    soon.restart()
+  }
+  function targetLine() {
+    if (!target) return ""
+    return strings.t(target.offline ? "target.offline" : "target").arg(target.path.replace(/^\/home\/[^\/]+/, "~")).arg(size(target.free))
   }
 
   function refresh() { if (!statusProcess.running) statusProcess.running = true }
@@ -76,12 +82,13 @@ BarWidget {
     if (popupOpen) refresh()
   }
 
-  // omarchy-shell yinon.camsend toggle|pick|convert '{"files": ["/a.mp4"]}'
+  // omarchy-shell yinon.camsend toggle|pick|convert '{"files": ["/a.mp4"]}'|saveTo /folder
   IpcHandler {
     target: "yinon.camsend"
     function toggle(): void { root.toggle() }
     function pick(): void { root.act("pick") }
     function convert(request: string): void { root.convert(request) }
+    function saveTo(folder: string): void { root.saveTarget(folder) }
   }
 
   function headline() {
@@ -176,12 +183,24 @@ BarWidget {
           var snapshot = JSON.parse(text)
           root.card = snapshot.card
           root.job = snapshot.job
+          root.target = snapshot.target || null
           root.newClips = snapshot.new || 0
           root.unfinished = snapshot.unfinished || 0
           root.now = Date.now() / 1000
         } catch (error) {
           console.warn("camsend: unreadable status")
         }
+      }
+    }
+  }
+
+  Process {
+    id: targetPicker
+    command: root.command("pick-target")
+    stdout: StdioCollector {
+      onStreamFinished: {
+        root.saveTarget(text.replace(/\n$/, ""))
+        root.popupOpen = true
       }
     }
   }
@@ -392,6 +411,14 @@ BarWidget {
           ? Commons.Color.urgent : Commons.Color.popups.text
       }
 
+      PlainLine {
+        text: root.targetLine()
+        visible: text !== ""
+        wrapMode: Text.Wrap
+        color: root.target && root.target.offline ? Commons.Color.urgent : Commons.Color.popups.text
+        opacity: 0.7
+      }
+
       PlainLine { text: strings.t("unfinished").arg(root.unfinished); visible: !root.active && root.unfinished > 0 }
 
       Flow {
@@ -420,6 +447,12 @@ BarWidget {
           visible: !root.active
           text: strings.t("button.pick-folder")
           onClicked: { root.close(); root.act("pick-folder") }
+        }
+        Button {
+          bordered: true
+          visible: !root.active
+          text: strings.t("button.pick-target")
+          onClicked: { root.close(); targetPicker.running = true }
         }
         Button {
           bordered: true

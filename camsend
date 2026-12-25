@@ -7,10 +7,14 @@
                             (a folder stands for every video in it)
     camsend pick            choose files in a dialog, then start
     camsend pick-folder     the same for a folder
+    camsend pick-target     choose the folder for the results; prints it
+    camsend check           try everything a job needs, here and on the mini
     camsend again           convert once more what the last job found already done
     camsend cancel    stop the job here and the encoder on the mini
     camsend connect   open the SSH connection (asks for the key in a terminal)
     camsend dismiss   forget the finished job
+
+Settings come from the widget's entry in shell.json; options override them.
 
 The originals are only ever read. Everything the job needs on the mini is one bash
 script (mini/camsend-worker), copied over at the start of each run.
@@ -55,6 +59,10 @@ RECONNECT = float(env("CAMSEND_RECONNECT", 24 * 3600))    # how long to wait for
 RESERVE = int(env("CAMSEND_RESERVE", 10 ** 9))            # bytes to leave free on this disk
 ROOM = int(env("CAMSEND_ROOM", 2 * 10 ** 9))              # and on the mini's disk
 GRACE = float(env("CAMSEND_GRACE", "60"))                 # for a disk to show what was deleted
+# Folders whose subfolders are mount points: never create one, the drive is just absent.
+DRIVES = [Path(p) for p in env("CAMSEND_DRIVES", "/run/media/{0}:/media/{0}:/media:/mnt".format(
+    env("USER") or "nobody")).split(":")]
+CONFIG = Path(env("XDG_CONFIG_HOME") or Path.home() / ".config") / "omarchy"
 RETRIES = 5
 HUNG = 90      # seconds after which a command on the mini counts as lost
 
@@ -102,6 +110,55 @@ def write_json(path, data):
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
     temporary.write_text(json.dumps(data))
     temporary.replace(path)
+
+
+def text_for(key):
+    """A notification in the Omarchy language, the way the shell picks it."""
+    try:
+        language = Path(env("CAMSEND_LANGUAGE") or CONFIG / "language").read_text().strip()
+    except OSError:
+        language = ""
+    if not re.fullmatch(r"[A-Za-z_-]{2,10}", language):
+        language = "en"
+    return (read_json(HERE / f"i18n/{language}.json", dict).get(key)
+            or read_json(HERE / "i18n/en.json", dict).get(key, key))
+
+
+def saved_settings():
+    """The widget's own entry in shell.json, as command line options."""
+    names = {"host": "host", "destination": "dest", "forgeff": "forgeff", "quality": "quality",
+             "source": "source", "keepConnection": "keep", "fetchTo": "fetch-to", "bits": "bits"}
+
+    def entry(node):
+        if isinstance(node, dict) and node.get("id") == "yinon.camsend":
+            return node
+        children = node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
+        return next((found for child in children if (found := entry(child))), None)
+
+    path = Path(env("CAMSEND_CONFIG") or CONFIG / "shell.json")
+    found = entry(read_json(path, dict) or read_json(path, list)) or {}
+    return [f"--{option}={found[name]}" for name, option in names.items()
+            if isinstance(found.get(name), (str, int)) and (found[name] != "" or name == "fetchTo")]
+
+
+def offline(path):
+    """The name of the external drive this path is on, if it is not mounted now."""
+    path = Path(path)
+    for base in DRIVES:
+        if base in path.parents:
+            inside = [p for p in (path, *path.parents) if p == base or base in p.parents]
+            return "" if any(os.path.ismount(p) for p in inside) else path.relative_to(base).parts[0]
+    return ""
+
+
+def filesystem(path):
+    return subprocess.run(["findmnt", "-no", "FSTYPE", "-T", str(path)],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def portable_name(stem):
+    """The name without what exFAT, NTFS and FAT refuse."""
+    return re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", stem).rstrip(". ") or "video"
 
 
 def number(text):
@@ -379,29 +436,49 @@ class Mini:
         answer = asked.stdout.strip()
         if not answer.isdigit():
             return None
+        try:
+            return self.receive(int(answer), output, quoted, ident, folder, stem, on_percent)
+        except OSError as error:
+            if offline(folder):                   # pulled out while we were writing
+                raise JobError("target-drive", offline(folder)) from error
+            raise JobError("fetch", str(error)) from error
+
+    def receive(self, size, output, quoted, ident, folder, stem, on_percent):
+        """Straight into the folder: nothing passes through any other disk."""
+        if offline(folder):
+            raise JobError("target-drive", offline(folder))
         folder.mkdir(parents=True, exist_ok=True)
-        if int(answer) + RESERVE > shutil.disk_usage(folder).free:
+        if size >= 2 ** 32 and filesystem(folder) in ("vfat", "msdos"):
+            raise JobError("fat", output)
+        if size + RESERVE > shutil.disk_usage(folder).free:
             raise JobError("local-space", str(folder))
         part = folder / f".camsend-{ident}.part"
-        error = self.rsync([], f"{self.host}:{remote}", str(part), on_percent)
+        error = self.rsync([], f"{self.host}:{self.dest}/{output}", str(part), on_percent)
         if error:
             raise JobError("fetch", error)
-        if part.stat().st_size != int(answer):
+        if part.stat().st_size != size:
             part.unlink()
             raise JobError("fetch", f"{output} arrived incomplete")
         # The mini's copy is deleted on the strength of this, so read both files back.
-        patience = HUNG + int(answer) / 50e6
+        patience = HUNG + size / 50e6
         theirs = self.run(f"shasum -a 256 < {quoted}", timeout=patience)
         if theirs.returncode:
             raise JobError("connect", theirs.stderr.strip())
         with part.open("rb") as handle:
             os.fsync(handle.fileno())
+            # Out of the cache, so that the drive itself is read, not our memory of it.
+            os.posix_fadvise(handle.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
             ours = hashlib.file_digest(handle, "sha256").hexdigest()
         if theirs.stdout.split()[:1] != [ours]:
             part.unlink()
             raise JobError("fetch", f"{output} arrived damaged")
-        target = free_path(folder, stem)
+        target = free_path(folder, portable_name(stem))
         part.rename(target)
+        entry = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(entry)      # the new name has to survive a pulled plug too
+        finally:
+            os.close(entry)
         return target
 
     def drop(self, ident, size):
@@ -544,7 +621,7 @@ def patiently(mini, job, action):
             if lost_at is None:
                 lost_at = time.time()
                 job.update(waiting=True)
-                notify("Связь с Mac mini потеряна. Открой CamSend и нажми «Подключиться»")
+                notify(text_for("notify.lost"))
             if time.time() - lost_at > RECONNECT:
                 raise JobError("connect")
         time.sleep(POLL)
@@ -573,6 +650,11 @@ def variant_of(options):
     return f"{options.bits}bit q{options.quality}"
 
 
+def is_gone(path):
+    """Deleted, as far as we can tell: not merely on a drive that is unplugged."""
+    return not Path(path).exists() and not offline(path)
+
+
 def renew(options, asked, fetched):
     """Fresh ids for files to convert once more: on request, or because the result is gone.
 
@@ -580,7 +662,7 @@ def renew(options, asked, fetched):
     """
     files, usual = {}, {}
     for ident, path in asked.items():
-        if options.again or (ident in fetched and not Path(fetched[ident]).exists()):
+        if options.again or (ident in fetched and is_gone(fetched[ident])):
             fresh = clip_id(path, variant=f"{variant_of(options)} {options.again or time.time()}")
             usual[fresh] = ident
             ident = fresh
@@ -622,6 +704,8 @@ def run_job(options):
         raise JobError("no-video" if options.files else "no-card")
     asked, usual = renew(options, asked or {}, fetched) if options.files else (asked or {}, {})
     job.update(skipped=skipped)
+    if folder and offline(folder):                # now, not after hours of converting
+        raise JobError("target-drive", offline(folder))
     if not mini.connect(options.keep):
         raise JobError("connect")
     mini.install_worker()
@@ -648,7 +732,7 @@ def run_job(options):
     def brought(ident):
         """A card's clip comes back once; a file asked for by name, whenever it is not here."""
         path = fetched.get(ident)
-        return path is not None and (not options.files or Path(path).exists())
+        return path is not None and (not options.files or not is_gone(path))
 
     wanted = {i: str(sources.get(i, names[i])) for i in [*sources, *pending]
               if folder and i not in gone and (i in wanted or i in pending or not brought(i))}
@@ -772,6 +856,8 @@ def run_job(options):
         finally:
             job.update(making_room=False)
             mini.worker("eof")    # whatever arrived gets converted, then the worker exits
+    elif pending:
+        mini.worker("eof")        # all of it was there already
 
     job.update(phase="converting")
     idle = 0
@@ -818,11 +904,11 @@ def send(mini, job, path, ident, refresh):
 def finish(job):
     job.update(phase="done", current=None, eta=None, speed=0,
                finished_at=time.time())
-    text = f"Конвертировано: {job.data['converted']} из {job.data['total']}"
+    text = text_for("notify.done").replace("%1", str(job.data["converted"])).replace("%2", str(job.data["total"]))
     if not job.data["total"] and not job.data["fetched"]:
-        text = "Новых видео нет: всё уже сконвертировано"
+        text = text_for("phase.nothing")
     if job.data["fetched"]:
-        text += f", получено: {job.data['fetched']}"
+        text += ", " + text_for("notify.received").replace("%1", str(job.data["fetched"]))
     notify(text)
 
 
@@ -848,7 +934,7 @@ def fail(code, detail):
     job.update(phase="error", error=code, detail=detail, current=None, waiting=False,
                finished_at=time.time())
     write_json(STATE / "job.json", job)
-    notify("Задача остановилась с ошибкой")
+    notify(text_for("notify.failed"))
 
 
 def run(options):
@@ -860,7 +946,7 @@ def run(options):
             except BlockingIOError:
                 time.sleep(0.05)
         else:
-            notify("Уже идёт другая задача. Дождись её или отмени.")
+            notify(text_for("notify.busy"))
             return 1
         lock.truncate(0)
         lock.write(str(os.getpid()))
@@ -899,15 +985,74 @@ def again(options):
     return start(options) if options.files else 1
 
 
-def pick(options, folder=False):
-    """The desktop's own file dialog; cancelling it starts nothing."""
+def pick_target():
+    """Print the folder chosen for the results; the widget saves it in shell.json."""
+    folder = choose(folder=True)
+    if folder:
+        print(folder[0])
+    return 0 if folder else 1
+
+
+def choose(folder):
+    """The desktop's own file dialog. Nothing, if it was cancelled."""
     command = env("CAMSEND_PICKER", "omarchy-file-select")
     chosen = subprocess.run(
         [command, "--title", "CamSend", *(["--directory"] if folder else [
             "--multiple", "--extensions", " ".join(e.lstrip(".") for e in VIDEO)])],
         stdout=subprocess.PIPE, text=True)
-    options.files = [line for line in chosen.stdout.splitlines() if line.startswith("/")]
-    return start(options) if chosen.returncode == 0 and options.files else 1
+    return [line for line in chosen.stdout.splitlines()
+            if line.startswith("/") and chosen.returncode == 0]
+
+
+def pick(options, folder=False):
+    options.files = choose(folder)
+    return start(options) if options.files else 1
+
+
+def target_of(options):
+    """Where the results go, and whether they can."""
+    if not options.fetch_to:
+        return None
+    folder = Path(options.fetch_to).expanduser()
+    if offline(folder):
+        return {"path": str(folder), "offline": True, "free": 0}
+    existing = next(p for p in (folder, *folder.parents) if p.exists())
+    return {"path": str(folder), "offline": False, "free": shutil.disk_usage(existing).free}
+
+
+def check(options):
+    """Everything a job relies on, one line each; 1 if something is missing."""
+    failures = 0
+
+    def report(good, text):
+        nonlocal failures
+        failures += not good
+        print(f"{'ok  ' if good else 'FAIL'}  {text}", flush=True)
+        return good
+
+    for tool in ("ssh", "rsync", "findmnt"):
+        report(shutil.which(tool), f"here: {tool}")
+    target = target_of(options)
+    if target is None:
+        report(True, "here: results stay on the mini (fetchTo is empty)")
+    elif target["offline"]:
+        report(False, f"here: the drive for {target['path']} is not connected")
+    else:
+        existing = next(p for p in map(Path, (target["path"], *Path(target["path"]).parents)) if p.exists())
+        report(os.access(existing, os.W_OK),
+               f"here: results go to {target['path']}, {target['free'] / 1e9:.0f} GB free")
+    mini = Mini(options.host, options.dest)
+    if not report(mini.connect(options.keep), f"SSH connection to {options.host}"):
+        print("      The address and the key belong to this name in ~/.ssh/config")
+        return 1
+    mini.install_worker()
+    answer = mini.worker("check", options.forgeff, f"hevc-{options.bits}bit")
+    lines = [line.split("\t", 1) for line in answer.stdout.splitlines() if "\t" in line]
+    for verdict, text in lines:
+        report(verdict == "ok", f"{options.host}: {text}")
+    if answer.returncode or not lines:
+        report(False, f"{options.host}: the check did not finish: {answer.stderr.strip()[-200:]}")
+    return 1 if failures else 0
 
 
 def current_job():
@@ -941,7 +1086,7 @@ def cancel(options):
 def status(options):
     card = find_card(options.source)
     snapshot = {"card": None, "new": None, "job": current_job(), "connected": False,
-                "unfinished": len(read_wanted())}
+                "unfinished": len(read_wanted()), "target": target_of(options)}
     if card:
         try:
             clips, _ = list_clips(card)
@@ -963,7 +1108,7 @@ def main(argv):
     global STATE
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--host", default="mini", help="SSH host of the Mac mini")
-    parser.add_argument("--dest", default="/Volumes/MEDIA_4TB/CamSend", help="output folder on the mini")
+    parser.add_argument("--dest", default="/Users/Shared/CamSend", help="output folder on the mini")
     parser.add_argument("--forgeff", default="github/ForgeFF/script/forgeff",
                         help="ForgeFF CLI on the mini (relative to its home)")
     parser.add_argument("--quality", type=int, default=60, choices=range(1, 101), metavar="1-100")
@@ -973,12 +1118,13 @@ def main(argv):
                         help="how long an idle SSH connection stays open without asking again")
     parser.add_argument("--fetch-to", default="~/Videos/CamSend",
                         help="folder here for the converted videos; empty leaves them on the mini")
-    parser.add_argument("command", choices=("status", "start", "run", "pick", "pick-folder", "again",
+    parser.add_argument("command", choices=("status", "start", "run", "pick", "pick-folder", "pick-target",
+                                            "check", "again",
                                             "cancel", "connect", "dismiss"))
     parser.add_argument("--again", default="", help=argparse.SUPPRESS)
     parser.add_argument("files", nargs="*",
                         help="videos or folders to convert instead of the camera card")
-    options = parser.parse_intermixed_args(argv)
+    options = parser.parse_intermixed_args([*saved_settings(), *argv])
     options.files = [os.path.abspath(f) for f in options.files]     # remembered across runs
     if not options.host or options.host.startswith("-"):
         parser.error("host must not start with '-'")
@@ -993,6 +1139,10 @@ def main(argv):
         return run(options)
     if options.command in ("pick", "pick-folder"):
         return pick(options, options.command == "pick-folder")
+    if options.command == "pick-target":
+        return pick_target()
+    if options.command == "check":
+        return check(options)
     if options.command == "again":
         return again(options)
     if options.command == "cancel":
