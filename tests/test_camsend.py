@@ -1360,6 +1360,28 @@ echo Filesystem; echo "disk {kib} 0 $free 0% /"
         self.wait_for(lambda: "running\t0" in self.worker("status").stdout,
                       "the worker is still waiting for more", 5)
 
+    def test_98_documentation_has_no_dead_ends(self):
+        import re
+        for name in ("README.md", "README.ru.md", "docs/guide.md", "docs/guide.ru.md", "docs/development.md"):
+            page = PLUGIN / name
+            for link in re.findall(r'(?:\]\(|src="|href=")([^)"]+)', page.read_text()):
+                if link.startswith("http"):
+                    continue
+                target, _, anchor = link.partition("#")
+                other = page.parent / target
+                self.assertTrue(other.exists(), (name, link))
+                if anchor:
+                    heads = [re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-")
+                             for h in re.findall(r"^#+ (.+)$", other.read_text(), re.M)]
+                    self.assertIn(anchor, heads, name)
+
+    def test_98_both_languages_have_the_same_sections_and_commands(self):
+        import re
+        for english, russian in (("README.md", "README.ru.md"), ("docs/guide.md", "docs/guide.ru.md")):
+            pages = [(PLUGIN / p).read_text() for p in (english, russian)]
+            self.assertEqual(*[len(re.findall(r"^## ", p, re.M)) for p in pages])
+            self.assertEqual(*[re.findall(r"^```.*?^```", p, re.M | re.S) for p in pages])
+
     def test_41_pick_starts_with_the_chosen_files(self):
         video = self.webm("My talk.webm")
         picker = self.script("picker", f'#!/bin/bash\necho "{video}"\n')
