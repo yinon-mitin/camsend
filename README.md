@@ -1,0 +1,41 @@
+# CamSend
+
+Uses the Mac mini as a conversion server: sends videos there, converts them to
+10-bit HEVC with ForgeFF's `hevc-10bit` preset, and brings the results back to
+this laptop. Takes any files you choose (MP4, MOV, M4V, MKV, WebM) or the clips on
+a mounted camera card (`PRIVATE/M4ROOT/CLIP`).
+
+Open it from the bar icon, or from the Omarchy menu under Trigger.
+
+The originals are only read. Results arrive in `~/Videos/CamSend`, and a copy
+stays in the destination folder on the mini. A video that fails keeps its copy in
+`<destination>/.camsend/failed`.
+
+## Overnight
+
+The SSH connection stays open for as long as a job runs; `keepConnection` only
+counts idle time after it. If the link is lost, the mini goes on converting what it
+has received, and the job waits up to a day. Reopening needs the key: press
+Connect. A job cut short by a reboot is finished with Continue, card or no card.
+On battery, closing the lid suspends the laptop; on external power it does not.
+
+## Settings (the widget's entry in `shell.json`)
+
+| Key | Default |
+|---|---|
+| `host` | `mini` (SSH host) |
+| `destination` | `/Volumes/MEDIA_4TB/CamSend` (on the mini) |
+| `fetchTo` | `~/Videos/CamSend` (here) |
+| `quality` | `60` (1-100, higher is larger) |
+| `forgeff` | `github/ForgeFF/script/forgeff` |
+| `keepConnection` | `10m` (idle SSH connection, then the key is asked again) |
+| `source` | the camera card |
+
+## Files
+
+- `camsend`: the laptop side (`camsend --help`; `camsend start FILE...` in a terminal)
+- `mini/camsend-worker`: copied to the mini on every run
+- `tests/`: `python3 -m unittest discover -s tests`
+
+To convert a clip again, delete its line in `<destination>/.camsend/ledger.tsv`.
+Logs: `~/.local/state/camsend/camsend.log` here, `.camsend/worker.log` on the mini.

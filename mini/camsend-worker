@@ -1,0 +1,282 @@
+#!/bin/bash
+# Runs on the Mac mini (bash 3.2, BSD tools): converts whatever the laptop drops
+# into DEST/.camsend/inbox/<clip id>/, and keeps going if the laptop disconnects.
+#
+#   camsend-worker prepare|eof|status|stop DEST
+#   camsend-worker run DEST FORGEFF QUALITY
+#
+# Liveness is a kernel lock on DEST/.camsend/lock, held on descriptor 9 for as
+# long as the worker lives. A recycled PID cannot fake it.
+#
+# Every removal names its variables as ${x:?}, so an empty one stops the script.
+set -u
+PATH="$PATH:/opt/homebrew/bin"
+
+command=$1
+dest=$2
+jobs_dir="$dest/.camsend"
+inbox="$jobs_dir/inbox"
+work="$jobs_dir/work"
+failed="$jobs_dir/failed"
+ledger="$jobs_dir/ledger.tsv"   # clip id<TAB>name<TAB>output name
+tick=${CAMSEND_TICK:-2}
+kill_wait=${CAMSEND_KILL_WAIT:-10}
+encoder=''
+
+case $dest in
+    /*) ;;
+    *) echo "destination must be an absolute path: $dest" >&2; exit 3 ;;
+esac
+
+# flock MODE TRIES, on descriptor 9. macOS has no flock(1), but it has perl.
+lock_fd() {
+    perl -MFcntl=:flock -e '
+        open(my $f, ">>&=", 9) or exit 1;
+        my $mode = $ARGV[0] eq "shared" ? LOCK_SH : LOCK_EX;
+        for (1 .. $ARGV[1]) {
+            exit 0 if flock($f, $mode | LOCK_NB);
+            select(undef, undef, undef, 0.1);
+        }
+        exit 1' "$1" "$2"
+}
+
+worker_alive() {
+    [ -e "$jobs_dir/lock" ] || return 1
+    ! ( lock_fd shared 1 ) 9>>"$jobs_dir/lock"
+}
+
+# wait_for_exit SECONDS: true once no worker is running.
+wait_for_exit() {
+    local end=$((SECONDS + $1))
+    while worker_alive; do
+        [ "$SECONDS" -ge "$end" ] && return 1
+        sleep 0.2
+    done
+}
+
+drive_missing() {
+    case $dest in
+        /Volumes/*/*)
+            local volume=${dest#/Volumes/}
+            [ ! -d "/Volumes/${volume%%/*}" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+# probe FILE ARGS: the container is pinned by the file's first bytes, never its
+# name: a playlist renamed to .MP4 must not be followed.
+probe() {
+    local file=$1
+    shift
+    case $(head -c 8 "$file" | od -An -tx1 | tr -d ' \n') in
+        ????????66747970) ffprobe -v error -f mov -protocol_whitelist file "$@" "$file" ;;
+        1a45dfa3*) ffprobe -v error -f matroska -protocol_whitelist file "$@" "$file" ;;
+        *) return 1 ;;
+    esac
+}
+
+duration_of() {
+    probe "$1" -show_entries format=duration -of csv=p=0
+}
+
+# ForgeFF lets FFmpeg guess the format, so only files that FFmpeg can only
+# guess as MP4/MOV or Matroska/WebM are handed to it.
+is_clip() {
+    [ -n "$(duration_of "$1")" ]
+}
+
+# Encoded as HEVC, and as long as the source to within half a second.
+good_output() {
+    local codec
+    codec=$(probe "$2" -select_streams v:0 -show_entries stream=codec_name -of csv=p=0)
+    [ "$codec" = hevc ] || return 1
+    awk -v a="$(duration_of "$1")" -v b="$(duration_of "$2")" 'BEGIN {
+        number = "^[0-9]+([.][0-9]+)?$"
+        if (a !~ number || b !~ number) exit 1
+        d = a - b
+        if (d < 0) d = -d
+        exit !(a + 0 > 0 && b + 0 > 0 && d <= 0.5)
+    }'
+}
+
+# TERM, then KILL: the encoder has its own process group.
+stop_encoder() {
+    [ -n "$encoder" ] || return 0
+    local end=$((SECONDS + kill_wait))
+    kill -TERM -- "-$encoder" 2>/dev/null
+    while kill -0 -- "-$encoder" 2>/dev/null; do
+        if [ "$SECONDS" -ge "$end" ]; then
+            kill -KILL -- "-$encoder" 2>/dev/null
+            break
+        fi
+        sleep 0.2
+        # Reap it, or a dead leader keeps the group looking alive.
+        kill -0 "$encoder" 2>/dev/null || wait "$encoder" 2>/dev/null
+    done
+    wait "$encoder" 2>/dev/null
+    encoder=''
+}
+
+# A worker killed outright cannot stop its encoder. Whoever holds the lock now owns
+# work/, so anything still writing there is an orphan: stop it, drop its file.
+clear_orphans() {
+    local pid file
+    for pid in $(ps -axww -o pid=,command= | WORK="$work/" awk 'index($0, ENVIRON["WORK"]) { print $1 }'); do
+        kill -KILL "$pid" 2>/dev/null
+    done
+    for file in "$work"/*.mp4; do
+        [ -f "$file" ] && rm -f -- "${file:?}"
+    done
+}
+
+# Copies in failed/ stay until that clip converts: the card may be formatted by
+# then, which makes them the only ones left.
+#
+# Drop a queued copy and its now empty folder, once its video is in the ledger.
+drop_queued() {
+    local source=$1 id=$2
+    rm -f -- "${source:?}" && rmdir "${inbox:?}/${id:?}" 2>/dev/null
+}
+
+set_aside() {
+    local source=$1 id=$2 name=$3
+    echo "$id" >> "$jobs_dir/failed.list"
+    mv -- "$source" "$failed/$id-$name" && rmdir "${inbox:?}/${id:?}" 2>/dev/null
+}
+
+convert() {
+    local source=$1 id name stem target n status output
+    id=$(basename "$(dirname "$source")")
+    name=$(basename "$source")
+    stem=${name%.*}
+    output="${work:?}/${id:?}.$$.mp4"     # never shared with another worker's encoder
+
+    # Already converted: a copy left behind by a crash.
+    if [ -f "$ledger" ] && awk -F '\t' -v id="$id" '$1 == id { found = 1 } END { exit !found }' "$ledger"; then
+        drop_queued "$source" "$id"
+        return
+    fi
+    if ! is_clip "$source"; then
+        echo "failed: $name is not a readable video" >> "$jobs_dir/worker.log"
+        set_aside "$source" "$id" "$name"
+        return
+    fi
+    printf '%s\t%s\n' "$name" "$(duration_of "$source")" > "$jobs_dir/current"
+    : > "$jobs_dir/progress"
+
+    set -m   # own process group, so stopping takes FFmpeg down with ForgeFF
+    "$forgeff" convert "$source" --preset hevc-10bit --quality "$quality" \
+        --output "$output" --overwrite --progress \
+        < /dev/null > "$jobs_dir/progress" 2>> "$jobs_dir/worker.log" 9>&- &
+    encoder=$!
+    set +m
+    while kill -0 "$encoder" 2>/dev/null; do
+        [ -e "$jobs_dir/cancel" ] && break
+        sleep "$tick"
+    done
+    if [ -e "$jobs_dir/cancel" ]; then
+        stop_encoder
+        rm -f -- "${output:?}" "${jobs_dir:?}/current"
+        return
+    fi
+    wait "$encoder"
+    status=$?
+    encoder=''
+    rm -f "${jobs_dir:?}/current"
+
+    if [ "$status" -eq 0 ] && good_output "$source" "$output"; then
+        target="$stem.mp4"; n=1
+        while [ -e "$dest/$target" ]; do n=$((n + 1)); target="${stem}_$n.mp4"; done
+        # The queued copy goes only once the video and its record are in place.
+        touch -r "$source" "$output" &&
+            mv -- "$output" "$dest/$target" &&
+            rm -f -- "${failed:?}/${id:?}-${name:?}" &&
+            printf '%s\t%s\t%s\n' "$id" "$name" "$target" >> "$ledger" &&
+            drop_queued "$source" "$id"
+    else
+        echo "failed: $name (encoder status $status)" >> "$jobs_dir/worker.log"
+        rm -f -- "${output:?}"
+        set_aside "$source" "$id" "$name"
+    fi
+}
+
+case $command in
+    prepare)
+        if drive_missing; then echo "drive not connected: $dest" >&2; exit 3; fi
+        mkdir -p "$inbox" "$work" "$failed" || exit 3
+        # A worker must see these flags before they are cleared.
+        if [ -e "$jobs_dir/cancel" ]; then
+            if ! wait_for_exit "${CAMSEND_STOP_WAIT:-30}"; then
+                echo "the cancelled worker is still running" >&2
+                exit 4
+            fi
+        elif [ -e "$jobs_dir/eof" ]; then
+            # Still busy after this: it has a queue, and will take new clips too.
+            wait_for_exit 5
+        fi
+        rm -f "${jobs_dir:?}/eof" "${jobs_dir:?}/cancel" "${jobs_dir:?}/failed.list"
+        df -Pk "$dest" | awk 'NR == 2 { print $4 }'   # free KiB
+        ;;
+    eof)
+        touch "$jobs_dir/eof"
+        ;;
+    status)
+        if worker_alive; then printf 'running\t1\n'; else printf 'running\t0\n'; fi
+        # Queue before ledger: a clip moving between them shows up in one.
+        for file in "$inbox"/*/*; do
+            case $file in *.part) continue ;; esac
+            [ -f "$file" ] && printf 'queued\t%s\t%s\n' "$(basename "$(dirname "$file")")" "$(basename "$file")"
+        done
+        [ -f "$ledger" ] && awk -F '\t' '{ print "done\t" $1 "\t" $3 }' "$ledger"
+        [ -f "$jobs_dir/failed.list" ] && awk '{ print "failed\t" $0 }' "$jobs_dir/failed.list"
+        for file in "$failed"/*; do
+            [ -f "$file" ] && printf 'kept\t%s\n' "$(basename "$file")"
+        done
+        if [ -f "$jobs_dir/current" ]; then
+            position=$(awk -F= '$1 == "out_time_us" { v = $2 } END { printf "%.1f", v / 1000000 }' "$jobs_dir/progress")
+            IFS=$'\t' read -r name duration < "$jobs_dir/current"
+            printf 'current\t%s\t%s\t%s\n' "$name" "$position" "$duration"
+        fi
+        ;;
+    stop)
+        if [ -d "$jobs_dir" ]; then touch "$jobs_dir/cancel"; fi
+        ;;
+    run)
+        forgeff=$3
+        quality=$4
+        idle_limit=${CAMSEND_IDLE:-1800}
+        exec 9>>"$jobs_dir/lock"
+        lock_fd exclusive 20 || exit 0        # another worker has it
+        echo $$ > "$jobs_dir/worker.pid"
+        clear_orphans
+        trap 'stop_encoder; rm -f "${jobs_dir:?}/current"' EXIT
+        trap 'exit 143' TERM INT HUP
+        command -v caffeinate >/dev/null && { caffeinate -is -w $$ 9>&- & }
+        gave_up=' '      # clips that could not be moved out of the queue
+        idle_since=$SECONDS
+        while [ ! -e "$jobs_dir/cancel" ]; do
+            found=0
+            for file in "$inbox"/*/*; do
+                case $file in *.part) continue ;; esac
+                [ -f "$file" ] || continue
+                case $gave_up in *" $file "*) continue ;; esac
+                found=1
+                convert "$file"
+                [ -f "$file" ] && gave_up="$gave_up$file "
+                idle_since=$SECONDS
+                [ -e "$jobs_dir/cancel" ] && break
+            done
+            [ "$found" -eq 1 ] && continue
+            [ -e "$jobs_dir/eof" ] && break
+            # A copy still in flight keeps the worker waiting.
+            [ -n "$(find "$inbox" -name '*.part' -mmin -1 2>/dev/null)" ] && idle_since=$SECONDS
+            [ $((SECONDS - idle_since)) -ge "$idle_limit" ] && break
+            sleep "$tick"
+        done
+        ;;
+    *)
+        echo "unknown command: $command" >&2
+        exit 64
+        ;;
+esac
+exit 0

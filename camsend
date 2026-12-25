@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""Convert videos on the Mac mini and bring the results back.
+
+    camsend status          what is on the card and what the current job is doing (JSON)
+    camsend start [FILE..]  run a job in the background: these files, or the camera card
+    camsend run [FILE..]    the same in the foreground
+    camsend pick            choose files in a dialog, then start
+    camsend cancel    stop the job here and the encoder on the mini
+    camsend connect   open the SSH connection (asks for the key in a terminal)
+    camsend dismiss   forget the finished job
+
+The originals are only ever read. Everything the job needs on the mini is one bash
+script (mini/camsend-worker), copied over at the start of each run.
+
+The mini keeps converting without us. What it still owes us is written down in
+wanted.json, so a job cut short is finished by the next `start`, card or no card.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(mp4|mov)", re.IGNORECASE)
+VIDEO = (".mp4", ".mov", ".m4v", ".mkv", ".webm")
+CLIP_ID = re.compile(r"\d+-\d+-[0-9a-f]{12}")
+ACTIVE = ("connecting", "copying", "converting")
+WORKER = ".local/share/camsend/camsend-worker"
+SAMPLE = 64 * 1024
+
+env = os.environ.get
+CACHE = Path(env("CAMSEND_CACHE_DIR") or Path.home() / ".local/state/camsend")
+STATE = None      # set by private_state_dir()
+POLL = float(env("CAMSEND_POLL", "2"))
+RECONNECT = float(env("CAMSEND_RECONNECT", 24 * 3600))    # how long to wait for a lost mini
+RESERVE = int(env("CAMSEND_RESERVE", 10 ** 9))            # bytes to leave free on this disk
+RETRIES = 5
+HUNG = 90      # seconds after which a command on the mini counts as lost
+
+
+class JobError(Exception):
+    def __init__(self, code, detail=""):
+        super().__init__(code)
+        self.code, self.detail = code, detail
+
+
+def private_state_dir():
+    """The SSH socket and the job file must be out of other users' reach."""
+    if env("CAMSEND_STATE_DIR"):
+        path = Path(env("CAMSEND_STATE_DIR"))
+    elif env("XDG_RUNTIME_DIR"):
+        path = Path(env("XDG_RUNTIME_DIR")) / "camsend"
+    else:
+        sys.exit("camsend: XDG_RUNTIME_DIR is not set; refusing to keep state in /tmp")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        sys.exit(f"camsend: {path} must be a directory of yours with mode 700")
+    return path
+
+
+def read_json(path, kind):
+    """The file's content, or an empty `kind` if it is missing or not one."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return kind()
+    return data if isinstance(data, kind) else kind()
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
+    temporary.write_text(json.dumps(data))
+    temporary.replace(path)
+
+
+def number(text):
+    try:
+        value = float(text)
+    except ValueError:
+        return 0.0
+    return value if math.isfinite(value) else 0.0
+
+
+def find_card(source):
+    """The folder holding the camera's clips, or None."""
+    if source:
+        return Path(source) if Path(source).is_dir() else None
+    media = Path("/run/media") / env("USER", "")
+    return next(iter(sorted(media.glob("*/PRIVATE/M4ROOT/CLIP"))), None)
+
+
+def list_clips(card):
+    """(name -> stat) of the clips safe to send, and how many were skipped."""
+    clips, skipped = {}, 0
+    for path in sorted(card.iterdir()):
+        if path.suffix.lower() not in (".mp4", ".mov") or path.name.startswith("._"):
+            continue
+        info = path.lstat()
+        if SAFE_NAME.fullmatch(path.name) and stat.S_ISREG(info.st_mode):
+            clips[path.name] = info
+        else:
+            skipped += 1
+    return clips, skipped
+
+
+def clip_id(path, info=None):
+    """Name, size, shooting time and a sample of the content: cameras reuse names."""
+    info = info or path.stat()
+    digest = hashlib.sha256(path.name.encode() + b"\0")
+    with path.open("rb") as handle:
+        digest.update(handle.read(SAMPLE))
+        handle.seek(max(0, info.st_size - SAMPLE))
+        digest.update(handle.read(SAMPLE))
+    return f"{info.st_size}-{max(0, int(info.st_mtime))}-{digest.hexdigest()[:12]}"
+
+
+def identify(card, clips):
+    """(name -> id), reading each clip once and remembering the answer."""
+    known = read_json(CACHE / "ids.json", dict)
+    ids, fresh = {}, {}
+    for name, info in clips.items():
+        key = str(card / name)
+        stamp = [info.st_size, info.st_mtime_ns]
+        entry = known.get(key)
+        valid = (isinstance(entry, list) and len(entry) == 2 and entry[0] == stamp
+                 and isinstance(entry[1], str) and CLIP_ID.fullmatch(entry[1]))
+        ids[name] = entry[1] if valid else clip_id(card / name, info)
+        fresh[key] = [stamp, ids[name]]
+    if fresh != known:
+        write_json(CACHE / "ids.json", fresh)
+    return ids
+
+
+def remembered():
+    return {item for item in read_json(CACHE / "done.json", list) if isinstance(item, str)}
+
+
+def remember(done):
+    write_json(CACHE / "done.json", sorted(remembered() | done))
+
+
+def read_wanted():
+    """(id -> original path) of the videos still to be brought back."""
+    return {ident: path for ident, path in read_json(CACHE / "wanted.json", dict).items()
+            if CLIP_ID.fullmatch(ident) and isinstance(path, str) and path}
+
+
+def read_fetched():
+    """(id -> local path) of the videos already brought back."""
+    return {ident: path for ident, path in read_json(CACHE / "fetched.json", dict).items()
+            if isinstance(path, str)}
+
+
+def plain_name(path):
+    """A file name that needs no quoting anywhere on the way to the mini and back."""
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", path.stem).strip("._-") or "video"
+    return stem[:100] + path.suffix
+
+
+def free_path(folder, stem):
+    """A name in the folder that is not taken yet."""
+    target, n = folder / f"{stem}.mp4", 1
+    while target.exists() or target.is_symlink():
+        n += 1
+        target = folder / f"{stem}_{n}.mp4"
+    return target
+
+
+class Mini:
+    def __init__(self, host, dest):
+        self.host, self.dest = host, dest
+        self.ssh = env("CAMSEND_SSH", "ssh")
+        self.hung = False      # the last command got no answer, rather than a refusal
+        # Short, because a socket path is limited to about 100 characters.
+        self.socket = f"{STATE}/cm-{hashlib.sha256(host.encode()).hexdigest()[:12]}"
+        # ProxyCommand=false: never fall back to a connection of our own, which
+        # would ask for the key again on every poll.
+        self.options = ["-o", f"ControlPath={self.socket}", "-o", "BatchMode=yes",
+                        "-o", "ProxyCommand=false",
+                        "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes"]
+
+    def command(self, *options):
+        return [self.ssh, *self.options, *options, "--", self.host]
+
+    def connected(self):
+        return subprocess.run(self.command("-O", "check"), capture_output=True).returncode == 0
+
+    def connect(self, keep):
+        """Ask for the key in a real terminal; the plugin never sees the PIN."""
+        if self.connected():
+            return True
+        # auto, not yes: it replaces the socket a killed ssh left behind.
+        master = [self.ssh, "-fN", "-o", "ControlMaster=auto", "-o", f"ControlPath={self.socket}",
+                  "-o", f"ControlPersist={keep}",
+                  # Ride out ten minutes of silence: reopening takes a person.
+                  "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=20",
+                  "-o", "TCPKeepAlive=no",
+                  "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "--", self.host]
+        terminal = env("CAMSEND_TERMINAL", "omarchy-launch-floating-terminal-with-presentation")
+        subprocess.Popen([terminal, shlex.join(master)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + float(env("CAMSEND_CONNECT_TIMEOUT", "300"))
+        while time.time() < deadline:
+            if self.connected():
+                return True
+            time.sleep(min(POLL, 1))
+        return False
+
+    def run(self, line, **kwargs):
+        command = [*self.command(), line]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=HUNG, **kwargs)
+        except subprocess.TimeoutExpired:
+            self.hung = True
+            return subprocess.CompletedProcess(command, 255, "", "no answer")
+        self.hung = False
+        return result
+
+    def worker(self, command, *args):
+        words = " ".join(shlex.quote(a) for a in (command, self.dest, *args))
+        return self.run(f"{self.settings()} bash {WORKER} {words}")
+
+    def settings(self):
+        names = ("CAMSEND_TICK", "CAMSEND_IDLE", "CAMSEND_KILL_WAIT", "CAMSEND_STOP_WAIT")
+        return " ".join(f"{n}={shlex.quote(env(n))}" for n in names if env(n))
+
+    def install_worker(self):
+        """Replace the script by rename: a running one must keep its own text."""
+        script = (HERE / "mini/camsend-worker").read_text()
+        temporary = f"{WORKER}.$$"
+        line = (f"mkdir -p {os.path.dirname(WORKER)} && cat > {temporary} && "
+                f"mv -f {temporary} {WORKER}")
+        if self.run(line, input=script).returncode:
+            raise JobError("connect")
+
+    def start_worker(self, forgeff, quality):
+        words = " ".join(shlex.quote(a) for a in (self.dest, forgeff, str(quality)))
+        log = shlex.quote(f"{self.dest}/.camsend/worker.log")
+        self.run(f"{self.settings()} nohup bash {WORKER} run {words} >> {log} 2>&1 < /dev/null &")
+
+    def status(self):
+        result = self.worker("status")
+        if result.returncode:
+            raise JobError("connect", result.stderr.strip())
+        status = {"running": False, "done": {}, "queued": {}, "failed": set(), "kept": 0,
+                  "current": None}
+        for line in result.stdout.splitlines():
+            kind, *fields = line.split("\t")
+            if kind == "running":
+                status["running"] = fields == ["1"]
+            elif kind == "done" and fields and CLIP_ID.fullmatch(fields[0]):
+                status["done"][fields[0]] = fields[1] if len(fields) > 1 else ""
+            elif kind == "failed" and fields and CLIP_ID.fullmatch(fields[0]):
+                status["failed"].add(fields[0])
+            elif kind == "queued" and len(fields) == 2 and CLIP_ID.fullmatch(fields[0]):
+                status["queued"][fields[0]] = fields[1]
+            elif kind == "kept":
+                status["kept"] += 1
+            elif kind == "current" and len(fields) == 3:
+                duration = number(fields[2])
+                percent = min(100, round(100 * number(fields[1]) / duration)) if duration > 0 else 0
+                status["current"] = {"name": fields[0], "percent": percent}
+        return status
+
+    def rsync(self, options, source, target, on_percent):
+        """Returns an error text, empty if all went well."""
+        shell = shlex.join([self.ssh, *self.options])
+        process = subprocess.Popen(
+            ["rsync", "-e", shell, "--partial", "--times", "--timeout=300", "--info=progress2",
+             *options, "--", source, target],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for line in process.stdout:       # text mode splits on rsync's \r too
+            match = re.search(r"\s(\d+)%", line)
+            if match:
+                on_percent(int(match.group(1)))
+        error = process.stderr.read().strip()[-300:]
+        code = process.wait()
+        self.hung = code == 30            # rsync's own timeout
+        return (error or f"rsync exit {code}") if code else ""
+
+    def copy(self, source, name, ident, size, on_percent):
+        """Copy one clip into its own inbox folder, resuming a partial copy."""
+        folder = f"{self.dest}/.camsend/inbox/{ident}"
+        arrived = f"{folder}/{name}"
+        part = f"{arrived}.part"
+        quoted, final = shlex.quote(part), shlex.quote(arrived)
+        # A lost connection may hide that the last attempt did arrive.
+        ready = f"mkdir -p -- {shlex.quote(folder)} && if [ -f {final} ]; then echo here; fi"
+        prepared = self.run(ready)
+        if prepared.returncode:
+            raise JobError("copy", "cannot create the inbox folder")
+        if prepared.stdout.strip() == "here":
+            return
+        error = self.rsync(["--append-verify"], str(source), f"{self.host}:{part}", on_percent)
+        if error:
+            raise JobError("copy" if source.exists() else "card-removed", error)
+        # A partial copy longer than the clip can never be resumed: start it over.
+        check = (f"if [ $(wc -c < {quoted}) -eq {size} ]; then mv -n -- {quoted} {final}; "
+                 f"else unlink {quoted}; exit 1; fi")
+        if self.run(check).returncode:
+            raise JobError("copy", f"{name} arrived incomplete")
+
+    def fetch(self, output, ident, folder, stem, on_percent):
+        """Bring one converted video here. None if the mini no longer has it."""
+        if not SAFE_NAME.fullmatch(output):       # the mini names files, not paths
+            return None
+        remote = f"{self.dest}/{output}"
+        quoted = shlex.quote(remote)
+        asked = self.run(f"if [ -f {quoted} ]; then wc -c < {quoted}; else echo gone; fi")
+        if asked.returncode:
+            raise JobError("connect", asked.stderr.strip())
+        answer = asked.stdout.strip()
+        if not answer.isdigit():
+            return None
+        folder.mkdir(parents=True, exist_ok=True)
+        if int(answer) + RESERVE > shutil.disk_usage(folder).free:
+            raise JobError("local-space", str(folder))
+        part = folder / f".camsend-{ident}.part"
+        error = self.rsync([], f"{self.host}:{remote}", str(part), on_percent)
+        if error:
+            raise JobError("fetch", error)
+        if part.stat().st_size != int(answer):
+            part.unlink()
+            raise JobError("fetch", f"{output} arrived incomplete")
+        target = free_path(folder, stem)
+        part.rename(target)
+        return target
+
+
+class Job:
+    """The job file the bar widget reads."""
+
+    def __init__(self):
+        self.data = {"phase": "connecting", "total": 0, "sent": 0, "converted": 0, "failed": [],
+                     "kept": 0, "fetched": 0, "to_fetch": 0, "waiting": False,
+                     "skipped": 0, "copy_percent": 0, "current": None, "error": None,
+                     "detail": "", "finished_at": None}
+        self.lock = threading.Lock()
+        self.update()
+
+    def update(self, **changes):
+        with self.lock:
+            self.data.update(changes)
+            write_json(STATE / "job.json", self.data)
+
+
+def patiently(mini, job, action):
+    """Run the action, riding out hiccups and a lost connection.
+
+    Reopening the connection takes a person with the key, so while it is gone we
+    only say so and wait; the mini goes on converting what it already has.
+    """
+    misses, lost_at = 0, None
+    while True:
+        try:
+            if lost_at is None or mini.connected():
+                result = action()
+                if job.data["waiting"]:
+                    job.update(waiting=False)
+                return result
+            error = JobError("connect")
+        except JobError as problem:
+            if problem.code not in ("connect", "copy", "fetch"):
+                raise
+            error = problem
+        if mini.connected():
+            lost_at = None
+            misses += not mini.hung
+            if misses > RETRIES:
+                raise error
+        else:
+            if lost_at is None:
+                lost_at = time.time()
+                job.update(waiting=True)
+                notify("Связь с Mac mini потеряна. Открой CamSend и нажми «Подключиться»")
+            if time.time() - lost_at > RECONNECT:
+                raise JobError("connect")
+        time.sleep(POLL)
+
+
+def gather(options, files):
+    """(id -> original path) asked for now, and how many files were skipped.
+
+    None instead of the paths when there is neither a file nor a card.
+    """
+    if files:
+        paths = [Path(f) for f in files]
+        usable = [p for p in paths if p.suffix.lower() in VIDEO and p.is_file()]
+        return {clip_id(p): p for p in usable} or None, len(paths) - len(usable)
+    card = find_card(options.source)
+    if card is None:
+        return None, 0
+    clips, skipped = list_clips(card)
+    return {ident: card / name for name, ident in identify(card, clips).items()}, skipped
+
+
+def run_job(options):
+    mini = Mini(options.host, options.dest)
+    job = Job()
+    folder = Path(options.fetch_to).expanduser() if options.fetch_to else None
+    asked, skipped = gather(options, options.files)
+    wanted, fetched = read_wanted(), read_fetched()
+    if asked is None and (options.files or not wanted):
+        raise JobError("no-video" if options.files else "no-card")
+    asked = asked or {}
+    job.update(skipped=skipped)
+    if not mini.connect(options.keep):
+        raise JobError("connect")
+    mini.install_worker()
+    prepared = mini.worker("prepare")
+    if prepared.returncode:
+        code = {3: "drive", 4: "busy"}.get(prepared.returncode, "connect")
+        raise JobError(code, prepared.stderr.strip())
+
+    status = patiently(mini, job, mini.status)
+    remember(set(status["done"]))
+    # By id, not name: cameras reuse names. An unfinished job's files join in.
+    sources = {**{ident: Path(path) for ident, path in wanted.items()}, **asked}
+    names = {ident: path.name for ident, path in sources.items()}
+    pending = {i for i in sources if i not in status["done"]}
+    to_send = [i for i in sources if i in pending and i not in status["queued"]]
+    gone = [i for i in to_send if not sources[i].is_file()]       # nowhere to be had
+    to_send = [i for i in to_send if i not in gone]
+    # Clips an interrupted job left on the mini may be gone from the card by now.
+    for ident, name in status["queued"].items():
+        if ident not in status["done"]:
+            pending.add(ident)
+            names.setdefault(ident, name)
+
+    def brought(ident):
+        """A card's clip comes back once; a file asked for by name, whenever it is not here."""
+        path = fetched.get(ident)
+        return path is not None and (not options.files or Path(path).exists())
+
+    wanted = {i: str(sources.get(i, names[i])) for i in [*sources, *pending]
+              if folder and i not in gone and (i in wanted or i in pending or not brought(i))}
+    write_json(CACHE / "wanted.json", wanted)
+    lost = {names[i] for i in gone}
+    job.update(total=len(pending), sent=len(pending) - len(to_send) - len(gone),
+               kept=status["kept"], to_fetch=len(wanted), failed=sorted(lost))
+
+    needed = sum(sources[i].stat().st_size for i in to_send) * 1.3 / 1024   # copies plus output
+    if needed > number(prepared.stdout.strip()):
+        mini.worker("eof")
+        raise JobError("space")
+
+    def refresh():
+        now = mini.status()
+        failed = {names[i] for i in pending if i in now["failed"]}
+        job.update(converted=sum(1 for i in pending if i in now["done"]),
+                   failed=sorted(failed | lost), kept=now["kept"], current=now["current"])
+        remember(set(now["done"]))
+        return now
+
+    def bring_back(now):
+        for ident in [i for i in wanted if i in now["done"]]:
+            job.update(copy_percent=0)
+            path = patiently(mini, job, lambda: mini.fetch(
+                now["done"][ident], ident, folder, Path(names[ident]).stem,
+                lambda p: job.update(copy_percent=p)))
+            if path is None:
+                lost.add(names[ident])
+                job.update(failed=sorted({*job.data["failed"], *lost}))
+            else:
+                fetched[ident] = str(path)
+                write_json(CACHE / "fetched.json", fetched)
+                job.update(fetched=job.data["fetched"] + 1)
+            del wanted[ident]
+            write_json(CACHE / "wanted.json", wanted)
+
+    if pending:
+        mini.start_worker(options.forgeff, options.quality)
+        send(mini, job, [(sources[i], i) for i in to_send], refresh)
+
+    job.update(phase="converting")
+    idle = 0
+    while True:
+        now = patiently(mini, job, refresh)
+        bring_back(now)
+        settled = {i for i in pending if i in now["done"] or i in now["failed"] or i in gone}
+        if settled == pending:
+            for ident in list(wanted):
+                if ident not in now["done"]:      # failed: nothing will come of it
+                    del wanted[ident]
+            write_json(CACHE / "wanted.json", wanted)
+            return finish(job)
+        idle = 0 if now["running"] else idle + 1
+        if idle == 2:                             # the mini may have been restarted
+            mini.start_worker(options.forgeff, options.quality)
+        if idle > 7:
+            raise JobError("worker")
+        time.sleep(POLL)
+
+
+def send(mini, job, clips, refresh):
+    """Copy the clips over while the worker is already converting the first ones."""
+    stop = threading.Event()
+
+    def watch():
+        while not stop.wait(POLL):
+            try:
+                refresh()
+            except (JobError, OSError):
+                pass      # the copy loop deals with a lost connection
+
+    job.update(phase="copying")
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        for path, ident in clips:
+            job.update(copy_percent=0)
+            patiently(mini, job, lambda: mini.copy(
+                path, plain_name(path), ident, path.stat().st_size,
+                lambda p: job.update(copy_percent=p)))
+            job.update(sent=job.data["sent"] + 1)
+    finally:
+        stop.set()
+        watcher.join()
+        mini.worker("eof")    # whatever arrived gets converted, then the worker exits
+
+
+def finish(job):
+    job.update(phase="done", current=None, finished_at=time.time())
+    text = f"Конвертировано: {job.data['converted']} из {job.data['total']}"
+    if job.data["fetched"]:
+        text += f", получено: {job.data['fetched']}"
+    notify(text)
+
+
+def notify(text):
+    command = env("CAMSEND_NOTIFY", "omarchy-notification-send")
+    subprocess.run([command, "CamSend", text], capture_output=True, check=False)
+
+
+def locked(path):
+    """Whether a running job holds the lock."""
+    try:
+        with open(path) as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def fail(code, detail):
+    job = read_json(STATE / "job.json", dict)
+    job.update(phase="error", error=code, detail=detail, current=None, waiting=False,
+               finished_at=time.time())
+    write_json(STATE / "job.json", job)
+    notify("Задача остановилась с ошибкой")
+
+
+def run(options):
+    with open(STATE / "run.lock", "a+") as lock:
+        for _ in range(20):      # a status probe holds it for an instant
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.05)
+        else:
+            notify("Уже идёт другая задача. Дождись её или отмени.")
+            return 1
+        lock.truncate(0)
+        lock.write(str(os.getpid()))
+        lock.flush()
+        try:
+            run_job(options)
+        except JobError as error:
+            fail(error.code, error.detail)
+            return 1
+        except Exception as error:      # detached: nobody sees a traceback
+            CACHE.mkdir(parents=True, exist_ok=True)
+            with open(CACHE / "camsend.log", "a") as log:
+                log.write(f"--- {time.strftime('%F %T')}\n{traceback.format_exc()}")
+            fail("internal", f"{type(error).__name__}: {error}")
+            return 1
+    return 0
+
+
+def start(options):
+    """Spawn `run`, built from the parsed options so it cannot come out as `start`."""
+    inhibit = env("CAMSEND_INHIBIT",
+                  "systemd-inhibit --what=sleep --who=CamSend --why=Copying-camera-clips")
+    command = [*shlex.split(inhibit), sys.executable, str(Path(__file__).resolve()),
+               *(f"--{n}={getattr(options, n.replace('-', '_'))}" for n in SETTINGS), "run",
+               *options.files]
+    subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
+
+
+def pick(options):
+    """The desktop's own file dialog; cancelling it starts nothing."""
+    command = env("CAMSEND_PICKER", "omarchy-file-select")
+    chosen = subprocess.run(
+        [command, "--title", "CamSend", "--multiple",
+         "--extensions", " ".join(e.lstrip(".") for e in VIDEO)],
+        stdout=subprocess.PIPE, text=True)
+    options.files = [line for line in chosen.stdout.splitlines() if line.startswith("/")]
+    return start(options) if chosen.returncode == 0 and options.files else 1
+
+
+def current_job():
+    job = read_json(STATE / "job.json", dict) or None
+    if job and job.get("phase") in ACTIVE and not locked(STATE / "run.lock"):
+        # It may have finished between the two reads.
+        job = read_json(STATE / "job.json", dict)
+        if job and job.get("phase") in ACTIVE:
+            job.update(phase="error", error="interrupted")
+    return job
+
+
+def cancel(options):
+    job = read_json(STATE / "job.json", dict)
+    write_json(CACHE / "wanted.json", {})
+    if locked(STATE / "run.lock"):
+        try:
+            pid = int((STATE / "run.lock").read_text())
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+        if job:
+            job.update(phase="cancelled", current=None, waiting=False, finished_at=time.time())
+            write_json(STATE / "job.json", job)
+    mini = Mini(options.host, options.dest)
+    if mini.connected():
+        mini.worker("stop")
+    return 0
+
+
+def status(options):
+    card = find_card(options.source)
+    snapshot = {"card": None, "new": None, "job": current_job(), "connected": False,
+                "unfinished": len(read_wanted())}
+    if card:
+        try:
+            clips, _ = list_clips(card)
+            done = remembered()
+            snapshot["new"] = sum(1 for i in identify(card, clips).values() if i not in done)
+            snapshot["card"] = {"path": str(card), "clips": len(clips),
+                                "bytes": sum(i.st_size for i in clips.values())}
+        except OSError:
+            pass      # the card is on its way out
+    snapshot["connected"] = Mini(options.host, options.dest).connected()
+    print(json.dumps(snapshot))
+    return 0
+
+
+SETTINGS = ("host", "dest", "forgeff", "quality", "source", "keep", "fetch-to")
+
+
+def main(argv):
+    global STATE
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--host", default="mini", help="SSH host of the Mac mini")
+    parser.add_argument("--dest", default="/Volumes/MEDIA_4TB/CamSend", help="output folder on the mini")
+    parser.add_argument("--forgeff", default="github/ForgeFF/script/forgeff",
+                        help="ForgeFF CLI on the mini (relative to its home)")
+    parser.add_argument("--quality", type=int, default=60, choices=range(1, 101), metavar="1-100")
+    parser.add_argument("--source", default="", help="clip folder, instead of the camera card")
+    parser.add_argument("--keep", default="10m",
+                        help="how long an idle SSH connection stays open without asking again")
+    parser.add_argument("--fetch-to", default="~/Videos/CamSend",
+                        help="folder here for the converted videos; empty leaves them on the mini")
+    parser.add_argument("command", choices=("status", "start", "run", "pick", "cancel", "connect",
+                                            "dismiss"))
+    parser.add_argument("files", nargs="*", help="videos to convert instead of the camera card")
+    options = parser.parse_intermixed_args(argv)
+    options.files = [os.path.abspath(f) for f in options.files]     # remembered across runs
+    if not options.host or options.host.startswith("-"):
+        parser.error("host must not start with '-'")
+    if not options.dest.startswith("/"):
+        parser.error("dest must be an absolute path")
+    STATE = private_state_dir()
+    if options.command == "status":
+        return status(options)
+    if options.command == "start":
+        return start(options)
+    if options.command == "run":
+        return run(options)
+    if options.command == "pick":
+        return pick(options)
+    if options.command == "cancel":
+        return cancel(options)
+    if options.command == "connect":
+        return 0 if Mini(options.host, options.dest).connect(options.keep) else 1
+    (STATE / "job.json").unlink(missing_ok=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
