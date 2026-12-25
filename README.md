@@ -1,7 +1,7 @@
 # CamSend
 
 Uses the Mac mini as a conversion server: sends videos there, converts them to
-10-bit HEVC with ForgeFF's `hevc-10bit` preset, and brings the results back to
+8-bit HEVC with ForgeFF's `hevc-8bit` preset (hardware encoder), and brings the results back to
 this laptop. Takes any files you choose (MP4, MOV, M4V, MKV, WebM) or the clips on
 a mounted camera card (`PRIVATE/M4ROOT/CLIP`).
 
@@ -26,6 +26,7 @@ On battery, closing the lid suspends the laptop; on external power it does not.
 | `host` | `mini` (SSH host) |
 | `destination` | `/Volumes/MEDIA_4TB/CamSend` (on the mini) |
 | `fetchTo` | `~/Videos/CamSend` (here) |
+| `bits` | `8` (or `10`, which keeps 10-bit camera footage 10-bit) |
 | `quality` | `60` (1-100, higher is larger) |
 | `forgeff` | `github/ForgeFF/script/forgeff` |
 | `keepConnection` | `10m` (idle SSH connection, then the key is asked again) |

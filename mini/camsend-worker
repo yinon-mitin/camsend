@@ -3,7 +3,7 @@
 # into DEST/.camsend/inbox/<clip id>/, and keeps going if the laptop disconnects.
 #
 #   camsend-worker prepare|eof|status|stop DEST
-#   camsend-worker run DEST FORGEFF QUALITY
+#   camsend-worker run DEST FORGEFF QUALITY PRESET
 #
 # Liveness is a kernel lock on DEST/.camsend/lock, held on descriptor 9 for as
 # long as the worker lives. A recycled PID cannot fake it.
@@ -18,7 +18,7 @@ jobs_dir="$dest/.camsend"
 inbox="$jobs_dir/inbox"
 work="$jobs_dir/work"
 failed="$jobs_dir/failed"
-ledger="$jobs_dir/ledger.tsv"   # clip id<TAB>name<TAB>output name
+ledger="$jobs_dir/ledger.tsv"   # clip id<TAB>name<TAB>output name<TAB>output bytes
 tick=${CAMSEND_TICK:-2}
 kill_wait=${CAMSEND_KILL_WAIT:-10}
 encoder=''
@@ -161,11 +161,11 @@ convert() {
         set_aside "$source" "$id" "$name"
         return
     fi
-    printf '%s\t%s\n' "$name" "$(duration_of "$source")" > "$jobs_dir/current"
+    printf '%s\t%s\t%s\n' "$name" "$(duration_of "$source")" "$id" > "$jobs_dir/current"
     : > "$jobs_dir/progress"
 
     set -m   # own process group, so stopping takes FFmpeg down with ForgeFF
-    "$forgeff" convert "$source" --preset hevc-10bit --quality "$quality" \
+    "$forgeff" convert "$source" --preset "$preset" --quality "$quality" \
         --output "$output" --overwrite --progress \
         < /dev/null > "$jobs_dir/progress" 2>> "$jobs_dir/worker.log" 9>&- &
     encoder=$!
@@ -191,7 +191,8 @@ convert() {
         touch -r "$source" "$output" &&
             mv -- "$output" "$dest/$target" &&
             rm -f -- "${failed:?}/${id:?}-${name:?}" &&
-            printf '%s\t%s\t%s\n' "$id" "$name" "$target" >> "$ledger" &&
+            printf '%s\t%s\t%s\t%s\n' "$id" "$name" "$target" \
+                "$(wc -c < "$dest/$target" | tr -d ' ')" >> "$ledger" &&
             drop_queued "$source" "$id"
     else
         echo "failed: $name (encoder status $status)" >> "$jobs_dir/worker.log"
@@ -227,15 +228,19 @@ case $command in
             case $file in *.part) continue ;; esac
             [ -f "$file" ] && printf 'queued\t%s\t%s\n' "$(basename "$(dirname "$file")")" "$(basename "$file")"
         done
-        [ -f "$ledger" ] && awk -F '\t' '{ print "done\t" $1 "\t" $3 }' "$ledger"
+        [ -f "$ledger" ] && awk -F '\t' '{ print "done\t" $1 "\t" $3 "\t" $4 }' "$ledger"
         [ -f "$jobs_dir/failed.list" ] && awk '{ print "failed\t" $0 }' "$jobs_dir/failed.list"
         for file in "$failed"/*; do
             [ -f "$file" ] && printf 'kept\t%s\n' "$(basename "$file")"
         done
         if [ -f "$jobs_dir/current" ]; then
-            position=$(awk -F= '$1 == "out_time_us" { v = $2 } END { printf "%.1f", v / 1000000 }' "$jobs_dir/progress")
-            IFS=$'\t' read -r name duration < "$jobs_dir/current"
-            printf 'current\t%s\t%s\t%s\n' "$name" "$position" "$duration"
+            # Position in seconds, then the speed as a multiple of real time.
+            IFS=' ' read -r position speed <<EOF
+$(LC_ALL=C awk -F= '$1 == "out_time_us" { v = $2 } $1 == "speed" { s = $2 }
+                END { printf "%.1f %.2f\n", v / 1000000, s + 0 }' "$jobs_dir/progress")
+EOF
+            IFS=$'\t' read -r name duration id < "$jobs_dir/current"
+            printf 'current\t%s\t%s\t%s\t%s\t%s\n' "$name" "$position" "$duration" "$id" "$speed"
         fi
         ;;
     stop)
@@ -244,6 +249,7 @@ case $command in
     run)
         forgeff=$3
         quality=$4
+        preset=$5
         idle_limit=${CAMSEND_IDLE:-1800}
         exec 9>>"$jobs_dir/lock"
         lock_fd exclusive 20 || exit 0        # another worker has it

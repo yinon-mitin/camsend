@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "yinon.camsend",
   "name": "CamSend",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "yinon",
-  "description": "Converts videos or a camera card to 10-bit HEVC on the Mac mini and brings them back",
+  "description": "Converts videos or a camera card to HEVC on the Mac mini and brings them back",
   "kinds": [
     "bar-widget"
   ],

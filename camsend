@@ -51,6 +51,14 @@ RETRIES = 5
 HUNG = 90      # seconds after which a command on the mini counts as lost
 
 
+# What a file goes through, in order. A file only ever moves forward.
+STATES = ("waiting", "sending", "queued", "converting", "converted", "receiving", "received",
+          "failed")
+RANK = {state: rank for rank, state in enumerate(STATES)}
+# Rough share of the time each stage takes, for the one overall bar.
+WEIGHTS = {"sent": 0.2, "converted": 0.7, "received": 0.1}
+
+
 class JobError(Exception):
     def __init__(self, code, detail=""):
         super().__init__(code)
@@ -94,6 +102,34 @@ def number(text):
     except ValueError:
         return 0.0
     return value if math.isfinite(value) else 0.0
+
+
+def transfer_speed(line):
+    """Bytes a second from an rsync progress line, 0 if it has none."""
+    match = re.search(r"([\d.]+)([kMG]?)B/s", line)
+    scale = {"": 1, "k": 1e3, "M": 1e6, "G": 1e9}
+    return round(number(match.group(1)) * scale[match.group(2)]) if match else 0
+
+
+def progress_of(files, fetching):
+    """How far each stage and the whole job are, 0 to 1, big files counting for more."""
+    def stage(active, finished):
+        done = total = 0
+        for item in files:
+            weight = max(1, item["size"])
+            total += weight
+            if RANK[item["state"]] >= RANK[finished]:
+                done += weight
+            elif item["state"] == active:
+                done += weight * item["percent"] / 100
+        return round(done / total, 4) if total else 0
+
+    progress = {"sent": stage("sending", "queued"), "converted": stage("converting", "converted"),
+                "received": stage("receiving", "received")}
+    weights = {k: w for k, w in WEIGHTS.items() if fetching or k != "received"}
+    progress["overall"] = round(
+        sum(progress[k] * w for k, w in weights.items()) / sum(weights.values()), 4)
+    return progress
 
 
 def find_card(source):
@@ -248,8 +284,8 @@ class Mini:
         if self.run(line, input=script).returncode:
             raise JobError("connect")
 
-    def start_worker(self, forgeff, quality):
-        words = " ".join(shlex.quote(a) for a in (self.dest, forgeff, str(quality)))
+    def start_worker(self, forgeff, quality, bits):
+        words = " ".join(shlex.quote(a) for a in (self.dest, forgeff, str(quality), f"hevc-{bits}bit"))
         log = shlex.quote(f"{self.dest}/.camsend/worker.log")
         self.run(f"{self.settings()} nohup bash {WORKER} run {words} >> {log} 2>&1 < /dev/null &")
 
@@ -258,23 +294,25 @@ class Mini:
         if result.returncode:
             raise JobError("connect", result.stderr.strip())
         status = {"running": False, "done": {}, "queued": {}, "failed": set(), "kept": 0,
-                  "current": None}
+                  "sizes": {}, "current": None}
         for line in result.stdout.splitlines():
             kind, *fields = line.split("\t")
             if kind == "running":
                 status["running"] = fields == ["1"]
             elif kind == "done" and fields and CLIP_ID.fullmatch(fields[0]):
                 status["done"][fields[0]] = fields[1] if len(fields) > 1 else ""
+                status["sizes"][fields[0]] = int(number(fields[2])) if len(fields) > 2 else 0
             elif kind == "failed" and fields and CLIP_ID.fullmatch(fields[0]):
                 status["failed"].add(fields[0])
             elif kind == "queued" and len(fields) == 2 and CLIP_ID.fullmatch(fields[0]):
                 status["queued"][fields[0]] = fields[1]
             elif kind == "kept":
                 status["kept"] += 1
-            elif kind == "current" and len(fields) == 3:
+            elif kind == "current" and len(fields) == 5:
                 duration = number(fields[2])
                 percent = min(100, round(100 * number(fields[1]) / duration)) if duration > 0 else 0
-                status["current"] = {"name": fields[0], "percent": percent}
+                status["current"] = {"name": fields[0], "percent": percent, "id": fields[3],
+                                     "speed": number(fields[4])}
         return status
 
     def rsync(self, options, source, target, on_percent):
@@ -287,7 +325,7 @@ class Mini:
         for line in process.stdout:       # text mode splits on rsync's \r too
             match = re.search(r"\s(\d+)%", line)
             if match:
-                on_percent(int(match.group(1)))
+                on_percent(int(match.group(1)), transfer_speed(line))
         error = process.stderr.read().strip()[-300:]
         code = process.wait()
         self.hung = code == 30            # rsync's own timeout
@@ -349,14 +387,82 @@ class Job:
         self.data = {"phase": "connecting", "total": 0, "sent": 0, "converted": 0, "failed": [],
                      "kept": 0, "fetched": 0, "to_fetch": 0, "waiting": False,
                      "skipped": 0, "copy_percent": 0, "current": None, "error": None,
-                     "detail": "", "finished_at": None}
+                     "detail": "", "finished_at": None, "started_at": time.time(),
+                     "files": [], "progress": progress_of([], True), "folder": "",
+                     "speed": 0, "transfer_speed": 0, "eta": None}
+        self.rows = {}         # id -> its entry in data["files"]
+        self.pace = None       # (time, bytes converted) the estimate counts from
         self.lock = threading.Lock()
         self.update()
 
     def update(self, **changes):
         with self.lock:
             self.data.update(changes)
-            write_json(STATE / "job.json", self.data)
+            self.save()
+
+    def save(self):
+        self.data["progress"] = progress_of(self.data["files"], bool(self.data["folder"]))
+        write_json(STATE / "job.json", self.data)
+
+    def set_files(self, files):
+        with self.lock:
+            self.rows = {ident: {"name": name, "size": size, "state": state, "percent": 0,
+                                 "output_size": 0} for ident, name, size, state in files}
+            self.data["files"] = list(self.rows.values())
+            self.save()
+
+    def move(self, ident, state, **changes):
+        """Without the lock. News that is older than what we know is dropped."""
+        row = self.rows.get(ident)
+        if row and RANK[state] >= RANK[row["state"]]:
+            row.update({"percent": 0} if state != row["state"] else {}, state=state, **changes)
+
+    def file(self, ident, state, **changes):
+        with self.lock:
+            self.move(ident, state, **changes)
+            self.save()
+
+    def transfer(self, ident, state):
+        """A progress callback for one file on its way there or back."""
+        def on_percent(percent, speed):
+            with self.lock:
+                self.data.update(copy_percent=percent, transfer_speed=speed)
+                self.move(ident, state, percent=percent)
+                self.save()
+        return on_percent
+
+    def absorb(self, now):
+        """Take over what the mini says about each file, and estimate the time left."""
+        with self.lock:
+            current = now["current"]
+            for ident in self.rows:
+                if ident in now["done"]:
+                    self.move(ident, "converted", output_size=now["sizes"].get(ident, 0))
+                elif ident in now["failed"]:
+                    self.move(ident, "failed")
+                elif current and current["id"] == ident:
+                    self.move(ident, "converting", percent=current["percent"])
+                elif ident in now["queued"]:
+                    self.move(ident, "queued")
+            self.data["speed"] = current["speed"] if current else 0
+            self.data["eta"] = self.estimate()
+            self.save()
+
+    def estimate(self):
+        """Seconds until everything is converted, at the pace seen so far."""
+        total = sum(row["size"] for row in self.rows.values())
+        done = total * progress_of(self.data["files"], True)["converted"]
+        if self.data["waiting"]:
+            self.pace = None       # count afresh once the mini is back
+            return None
+        if self.pace is None:
+            if not self.data["current"]:
+                return None        # nothing has started yet
+            self.pace = (time.time(), done)
+        elapsed, converted = time.time() - self.pace[0], done - self.pace[1]
+        if converted <= 0 or elapsed <= 0:
+            return self.data["eta"]
+        return round((total - done) * elapsed / converted)
 
 
 def patiently(mini, job, action):
@@ -409,6 +515,13 @@ def gather(options, files):
     return {ident: card / name for name, ident in identify(card, clips).items()}, skipped
 
 
+def size_of(path):
+    try:
+        return path.stat().st_size if path else 0
+    except OSError:
+        return 0
+
+
 def run_job(options):
     mini = Mini(options.host, options.dest)
     job = Job()
@@ -454,6 +567,17 @@ def run_job(options):
     job.update(total=len(pending), sent=len(pending) - len(to_send) - len(gone),
                kept=status["kept"], to_fetch=len(wanted), failed=sorted(lost))
 
+    def state_of(ident):
+        if ident in gone:
+            return "failed"
+        if ident not in pending:
+            return "converted"
+        return "waiting" if ident in to_send else "queued"
+
+    listed = [i for i in names if i in pending or i in wanted or i in gone]
+    job.update(folder=str(folder) if folder else "")
+    job.set_files([(i, names[i], size_of(sources.get(i)), state_of(i)) for i in listed])
+
     needed = sum(sources[i].stat().st_size for i in to_send) * 1.3 / 1024   # copies plus output
     if needed > number(prepared.stdout.strip()):
         mini.worker("eof")
@@ -464,27 +588,32 @@ def run_job(options):
         failed = {names[i] for i in pending if i in now["failed"]}
         job.update(converted=sum(1 for i in pending if i in now["done"]),
                    failed=sorted(failed | lost), kept=now["kept"], current=now["current"])
+        job.absorb(now)
         remember(set(now["done"]))
         return now
 
     def bring_back(now):
         for ident in [i for i in wanted if i in now["done"]]:
-            job.update(copy_percent=0)
+            job.update(copy_percent=0, transfer_speed=0)
+            job.file(ident, "receiving")
             path = patiently(mini, job, lambda: mini.fetch(
                 now["done"][ident], ident, folder, Path(names[ident]).stem,
-                lambda p: job.update(copy_percent=p)))
+                job.transfer(ident, "receiving")))
+            job.update(transfer_speed=0)
             if path is None:
+                job.file(ident, "failed")
                 lost.add(names[ident])
                 job.update(failed=sorted({*job.data["failed"], *lost}))
             else:
                 fetched[ident] = str(path)
+                job.file(ident, "received", output_size=path.stat().st_size)
                 write_json(CACHE / "fetched.json", fetched)
                 job.update(fetched=job.data["fetched"] + 1)
             del wanted[ident]
             write_json(CACHE / "wanted.json", wanted)
 
     if pending:
-        mini.start_worker(options.forgeff, options.quality)
+        mini.start_worker(options.forgeff, options.quality, options.bits)
         send(mini, job, [(sources[i], i) for i in to_send], refresh)
 
     job.update(phase="converting")
@@ -501,7 +630,7 @@ def run_job(options):
             return finish(job)
         idle = 0 if now["running"] else idle + 1
         if idle == 2:                             # the mini may have been restarted
-            mini.start_worker(options.forgeff, options.quality)
+            mini.start_worker(options.forgeff, options.quality, options.bits)
         if idle > 7:
             raise JobError("worker")
         time.sleep(POLL)
@@ -523,11 +652,13 @@ def send(mini, job, clips, refresh):
     watcher.start()
     try:
         for path, ident in clips:
-            job.update(copy_percent=0)
+            job.update(copy_percent=0, transfer_speed=0)
+            job.file(ident, "sending")
             patiently(mini, job, lambda: mini.copy(
                 path, plain_name(path), ident, path.stat().st_size,
-                lambda p: job.update(copy_percent=p)))
-            job.update(sent=job.data["sent"] + 1)
+                job.transfer(ident, "sending")))
+            job.file(ident, "queued")
+            job.update(sent=job.data["sent"] + 1, transfer_speed=0)
     finally:
         stop.set()
         watcher.join()
@@ -535,7 +666,8 @@ def send(mini, job, clips, refresh):
 
 
 def finish(job):
-    job.update(phase="done", current=None, finished_at=time.time())
+    job.update(phase="done", current=None, eta=None, speed=0, transfer_speed=0,
+               finished_at=time.time())
     text = f"Конвертировано: {job.data['converted']} из {job.data['total']}"
     if job.data["fetched"]:
         text += f", получено: {job.data['fetched']}"
@@ -664,7 +796,7 @@ def status(options):
     return 0
 
 
-SETTINGS = ("host", "dest", "forgeff", "quality", "source", "keep", "fetch-to")
+SETTINGS = ("bits", "host", "dest", "forgeff", "quality", "source", "keep", "fetch-to")
 
 
 def main(argv):
@@ -675,6 +807,7 @@ def main(argv):
     parser.add_argument("--forgeff", default="github/ForgeFF/script/forgeff",
                         help="ForgeFF CLI on the mini (relative to its home)")
     parser.add_argument("--quality", type=int, default=60, choices=range(1, 101), metavar="1-100")
+    parser.add_argument("--bits", type=int, default=8, choices=(8, 10), help="HEVC colour depth")
     parser.add_argument("--source", default="", help="clip folder, instead of the camera card")
     parser.add_argument("--keep", default="10m",
                         help="how long an idle SSH connection stays open without asking again")

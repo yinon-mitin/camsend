@@ -56,7 +56,10 @@ if [[ $name == "${FAKE_SHORT:-}" ]]; then echo '0000ftyp duration=1.0' > "$out"
 elif [[ $name == *.webm ]]; then echo '0000ftyp duration=13.4' > "$out"
 elif [[ $name == "${FAKE_NA:-}" ]]; then echo '0000ftyp duration=N/A' > "$out"
 else cp "$input" "$out"; fi
-echo out_time_us=1000000
+echo out_time_us=6700000
+echo speed=2.5x
+[[ -n ${FAKE_HOLD:-} ]] && sleep "$FAKE_HOLD"
+exit 0
 '''
 
 # Refuses to probe unless the demuxer and protocols are pinned.
@@ -197,7 +200,7 @@ class CamSendTest(unittest.TestCase):
 
     def start_worker(self, **env):
         process = subprocess.Popen(
-            ["bash", str(WORKER), "run", str(self.dest), str(self.bin / "forgeff"), "60"],
+            ["bash", str(WORKER), "run", str(self.dest), str(self.bin / "forgeff"), "60", "hevc-8bit"],
             env=dict(self.env, **env), cwd=self.mini, start_new_session=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(process.wait, 10)
@@ -242,7 +245,7 @@ class CamSendTest(unittest.TestCase):
         self.assertEqual(self.outputs(), ["A_1.mp4", "A_2.mp4"])
         self.assertEqual({p.name: p.read_bytes() for p in self.card.iterdir()}, originals)
         self.assertEqual([p for p in (self.jobs / "inbox").rglob("*") if p.is_file()], [])
-        self.assertIn("--preset hevc-10bit --quality 60", self.log.read_text())
+        self.assertIn("--preset hevc-8bit --quality 60", self.log.read_text())
 
     def test_second_run_converts_only_new_clips(self):
         self.clip("A_1.MP4")
@@ -902,6 +905,99 @@ class CamSendTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(told.exists())
         first.wait(20)
+
+    # progress the widget can show
+
+    def test_60_depth_is_a_setting(self):
+        self.clip("A_1.MP4")
+        self.options += ["--bits", "10"]
+        self.run_job()
+        self.assertIn("--preset hevc-10bit", self.log.read_text())
+
+    def test_60_every_file_is_listed_with_its_result(self):
+        self.clip("A_1.MP4")
+        self.clip("A_2.MP4")
+        job = self.run_job(FAKE_FAIL="A_2.MP4")
+        size = (self.card / "A_1.MP4").stat().st_size
+        self.assertEqual(
+            [(f["name"], f["state"], f["size"], f["output_size"]) for f in job["files"]],
+            [("A_1.MP4", "received", size, size), ("A_2.MP4", "failed", size, 0)])
+        self.assertEqual(job["progress"], {"sent": 1, "converted": 1, "received": 1, "overall": 1})
+        self.assertEqual(job["folder"], str(self.home))
+        self.assertGreaterEqual(job["finished_at"], job["started_at"])
+
+    def test_60_encoding_progress_is_live(self):
+        self.clip("A_1.MP4")
+        self.clip("A_2.MP4")
+        process = self.start_run(FAKE_HOLD="2", FAKE_FAIL="none")
+        self.wait_for(lambda: self.phase() == "converting" and self.job()["speed"], "no speed shown")
+        job = self.job()
+        self.assertEqual(job["speed"], 2.5)
+        self.assertEqual((job["files"][0]["state"], job["files"][0]["percent"]), ("converting", 50))
+        self.assertEqual(job["files"][1]["state"], "queued")
+        self.assertAlmostEqual(job["progress"]["converted"], 0.25, 2)
+        self.wait_for(lambda: self.job()["eta"], "no time estimate")
+        process.wait(20)
+        job = self.job()
+        self.assertEqual((job["phase"], job["eta"], job["speed"]), ("done", None, 0), job)
+
+    def test_60_estimate_survives_the_gap_between_two_files(self):
+        module = load_module()
+        module.STATE = self.tmp
+        job = module.Job()
+        job.set_files([(i, i, 100, "queued") for i in "abcd"])
+
+        def poll(done, current):
+            now = {"done": dict.fromkeys(done, ""), "failed": set(), "queued": {}, "sizes": {},
+                   "current": current and {"id": current, "name": current, "percent": 0, "speed": 1}}
+            job.update(current=now["current"])
+            job.absorb(now)
+            return job.data["eta"]
+
+        poll("", "a")
+        job.pace = (time.time() - 10, 0)           # as if ten seconds had passed
+        self.assertEqual(poll("a", None), 30)      # one of four done, nothing running this instant
+        self.assertEqual(poll("a", "b"), 30)
+        job.update(waiting=True)
+        self.assertIsNone(poll("a", "b"))
+
+    def test_60_files_never_step_back(self):
+        module = load_module()
+        module.STATE = self.tmp
+        job = module.Job()
+        job.set_files([("a", "A.MP4", 10, "waiting")])
+        job.file("a", state="received")
+        job.file("a", state="converting", percent=5)      # a poll that was already on its way
+        self.assertEqual(job.data["files"][0]["state"], "received")
+
+    def test_60_progress_weighs_files_by_size(self):
+        module = load_module()
+        files = [dict(size=300, state="received", percent=0), dict(size=100, state="sending", percent=50)]
+        progress = module.progress_of(files, True)
+        self.assertEqual((progress["sent"], progress["converted"]), (0.875, 0.75))
+        self.assertLess(progress["overall"], 1)
+        self.assertEqual(module.progress_of([], True)["overall"], 0)
+        done = [dict(size=1, state="converted", percent=0)]
+        self.assertEqual(module.progress_of(done, False)["overall"], 1)
+
+    def test_60_rsync_speed_is_read(self):
+        read = load_module().transfer_speed
+        self.assertEqual(read("  1,234,567  45%   38.20MB/s    0:00:12"), 38_200_000)
+        self.assertEqual(read("        500   1%  900.00kB/s    0:00:12"), 900_000)
+        self.assertEqual(read("sending incremental file list"), 0)
+
+    def test_60_ledger_without_sizes_still_works(self):
+        clip = self.clip("A_1.MP4")
+        self.jobs.mkdir(parents=True)
+        (self.jobs / "ledger.tsv").write_text(f"{load_module().clip_id(clip)}\tA_1.MP4\tA_1.mp4\n")
+        shutil.copy2(clip, self.dest / "A_1.mp4")
+        job = self.run_job()
+        self.assertEqual((job["phase"], job["files"][0]["state"]), ("done", "received"), job)
+
+    def test_60_every_file_state_has_a_text(self):
+        for language in ("en", "ru"):
+            strings = json.loads((PLUGIN / f"i18n/{language}.json").read_text())
+            self.assertEqual([s for s in load_module().STATES if f"state.{s}" not in strings], [])
 
     def test_50_widget_is_always_on_the_bar(self):
         source = (PLUGIN / "BarWidget.qml").read_text()
