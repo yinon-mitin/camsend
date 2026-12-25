@@ -72,11 +72,12 @@ BarWidget {
   function headline() {
     if (!job) return ""
     if (waiting) return strings.t("phase.waiting")
+    if (job.phase === "done" && !job.total && !job.fetched) return strings.t("phase.nothing")
     return job.phase === "error" ? strings.t("error." + job.error) : strings.t("phase." + job.phase)
   }
 
   function summary() {
-    if (!card) return strings.t("card.none")
+    if (!card) return job ? "" : strings.t("hint")
     return strings.t("card.summary")
       .arg(strings.tn("card.clips", card.clips).arg(Commons.I18n.formatNumber(card.clips)))
       .arg(Commons.I18n.formatNumber(card.bytes / 1e9, 1))
@@ -178,7 +179,7 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: !root.active ? "\u{F0ED2}" : (root.files.length > 0 ? "\u{F0ED2} " + root.percent(root.progress.overall) : "\u{F0ED2} …")
+    text: !root.active ? "\u{F0567}" : (root.files.length > 0 ? "\u{F0567} " + root.percent(root.progress.overall) : "\u{F0567} …")
     active: root.waiting || (root.job !== null && root.job.phase === "error")
     tooltipText: root.active && root.job.eta ? strings.t("tooltip") + "\n" + root.timing() : strings.t("tooltip")
     onPressed: function(mouseButton) { root.toggle() }
@@ -251,7 +252,7 @@ BarWidget {
         font.pixelSize: Style.font.subtitle
         font.bold: true
       }
-      PlainLine { text: root.summary() }
+      PlainLine { text: root.summary(); visible: text !== "" }
       PlainLine { text: root.headline(); visible: text !== "" }
 
       Column {
@@ -382,7 +383,7 @@ BarWidget {
         }
         Button {
           bordered: true
-          visible: root.job !== null && root.job.fetched > 0 && !!root.job.folder
+          visible: root.job !== null && !!root.job.folder && (root.job.fetched > 0 || (!!root.job.already && root.job.already.length > 0))
           text: strings.t("button.folder")
           onClicked: { root.close(); Quickshell.execDetached(["xdg-open", root.job.folder]) }
         }
@@ -391,6 +392,18 @@ BarWidget {
           visible: !root.active
           text: strings.t("button.pick")
           onClicked: { root.close(); root.act("pick") }
+        }
+        Button {
+          bordered: true
+          visible: !root.active
+          text: strings.t("button.pick-folder")
+          onClicked: { root.close(); root.act("pick-folder") }
+        }
+        Button {
+          bordered: true
+          visible: !root.active && root.job !== null && !!root.job.already && root.job.already.length > 0
+          text: strings.t("button.again")
+          onClicked: root.act("again")
         }
         Button {
           bordered: true

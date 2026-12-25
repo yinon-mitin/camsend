@@ -2,8 +2,12 @@
 
 Uses the Mac mini as a conversion server: sends videos there, converts them to
 8-bit HEVC with ForgeFF's `hevc-8bit` preset (hardware encoder), and brings the results back to
-this laptop. Takes any files you choose (MP4, MOV, M4V, MKV, WebM) or the clips on
-a mounted camera card (`PRIVATE/M4ROOT/CLIP`).
+this laptop. Takes any videos you choose, every video in
+a folder, or the clips on a mounted camera card (`PRIVATE/M4ROOT/CLIP`). MP4, MOV,
+M4V, 3GP, MKV, WebM, AVI, TS/MTS/M2TS, MPG, FLV and WMV are accepted.
+
+A file already converted with the same settings is shown as done; Convert again
+makes a new copy.
 
 Open it from the bar icon, or from the Omarchy menu under Trigger.
 

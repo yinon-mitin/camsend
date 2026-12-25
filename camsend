@@ -4,7 +4,10 @@
     camsend status          what is on the card and what the current job is doing (JSON)
     camsend start [FILE..]  run a job in the background: these files, or the camera card
     camsend run [FILE..]    the same in the foreground
+                            (a folder stands for every video in it)
     camsend pick            choose files in a dialog, then start
+    camsend pick-folder     the same for a folder
+    camsend again           convert once more what the last job found already done
     camsend cancel    stop the job here and the encoder on the mini
     camsend connect   open the SSH connection (asks for the key in a terminal)
     camsend dismiss   forget the finished job
@@ -35,7 +38,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(mp4|mov)", re.IGNORECASE)
-VIDEO = (".mp4", ".mov", ".m4v", ".mkv", ".webm")
+VIDEO = (".mp4", ".mov", ".m4v", ".3gp", ".mkv", ".webm", ".avi", ".ts", ".mts", ".m2ts",
+         ".mpg", ".mpeg", ".flv", ".wmv")
 CLIP_ID = re.compile(r"\d+-\d+-[0-9a-f]{12}")
 ACTIVE = ("connecting", "copying", "converting")
 WORKER = ".local/share/camsend/camsend-worker"
@@ -154,10 +158,13 @@ def list_clips(card):
     return clips, skipped
 
 
-def clip_id(path, info=None):
-    """Name, size, shooting time and a sample of the content: cameras reuse names."""
+def clip_id(path, info=None, variant=""):
+    """Name, size, shooting time and a sample of the content: cameras reuse names.
+
+    The variant tells apart conversions of one file that should differ.
+    """
     info = info or path.stat()
-    digest = hashlib.sha256(path.name.encode() + b"\0")
+    digest = hashlib.sha256(path.name.encode() + b"\0" + variant.encode())
     with path.open("rb") as handle:
         digest.update(handle.read(SAMPLE))
         handle.seek(max(0, info.st_size - SAMPLE))
@@ -389,7 +396,7 @@ class Job:
                      "skipped": 0, "copy_percent": 0, "current": None, "error": None,
                      "detail": "", "finished_at": None, "started_at": time.time(),
                      "files": [], "progress": progress_of([], True), "folder": "",
-                     "speed": 0, "transfer_speed": 0, "eta": None}
+                     "already": [], "speed": 0, "transfer_speed": 0, "eta": None}
         self.rows = {}         # id -> its entry in data["files"]
         self.pace = None       # (time, bytes converted) the estimate counts from
         self.lock = threading.Lock()
@@ -499,15 +506,36 @@ def patiently(mini, job, action):
         time.sleep(POLL)
 
 
-def gather(options, files):
+def expand(files, results):
+    """The files, with every folder replaced by the videos in it.
+
+    Our own results are left out, unless that very folder was asked for.
+    """
+    paths = []
+    for path in map(Path, files):
+        if not path.is_dir():
+            paths.append(path)
+            continue
+        for found in sorted(path.rglob("*")):
+            inside = found.relative_to(path).parts
+            ours = results and results != path and results in found.parents and results not in path.parents
+            if (found.suffix.lower() in VIDEO and found.is_file() and not ours
+                    and not any(part.startswith(".") for part in inside)):
+                paths.append(found)
+    return paths
+
+
+def gather(options, files, results):
     """(id -> original path) asked for now, and how many files were skipped.
 
     None instead of the paths when there is neither a file nor a card.
     """
     if files:
-        paths = [Path(f) for f in files]
+        paths = expand(files, results)
         usable = [p for p in paths if p.suffix.lower() in VIDEO and p.is_file()]
-        return {clip_id(p): p for p in usable} or None, len(paths) - len(usable)
+        # Asked for by hand: other settings, or `again`, make it a new conversion.
+        variant = f"{options.bits}bit q{options.quality} {options.again}"
+        return {clip_id(p, variant=variant): p for p in usable} or None, len(paths) - len(usable)
     card = find_card(options.source)
     if card is None:
         return None, 0
@@ -526,7 +554,7 @@ def run_job(options):
     mini = Mini(options.host, options.dest)
     job = Job()
     folder = Path(options.fetch_to).expanduser() if options.fetch_to else None
-    asked, skipped = gather(options, options.files)
+    asked, skipped = gather(options, options.files, folder)
     wanted, fetched = read_wanted(), read_fetched()
     if asked is None and (options.files or not wanted):
         raise JobError("no-video" if options.files else "no-card")
@@ -574,9 +602,16 @@ def run_job(options):
             return "converted"
         return "waiting" if ident in to_send else "queued"
 
-    listed = [i for i in names if i in pending or i in wanted or i in gone]
+    # Files asked for by hand that are here already: say so instead of showing nothing.
+    already = [i for i in asked if options.files and i not in pending and i not in wanted]
+    listed = [i for i in names if i in pending or i in wanted or i in gone or i in already]
     job.update(folder=str(folder) if folder else "")
     job.set_files([(i, names[i], size_of(sources.get(i)), state_of(i)) for i in listed])
+    for ident in already:
+        here = fetched.get(ident) if folder else None
+        job.file(ident, "received" if here else "converted",
+                 output_size=size_of(Path(here)) if here else status["sizes"].get(ident, 0))
+    job.update(already=[str(sources[i]) for i in already])
 
     needed = sum(sources[i].stat().st_size for i in to_send) * 1.3 / 1024   # copies plus output
     if needed > number(prepared.stdout.strip()):
@@ -669,6 +704,8 @@ def finish(job):
     job.update(phase="done", current=None, eta=None, speed=0, transfer_speed=0,
                finished_at=time.time())
     text = f"Конвертировано: {job.data['converted']} из {job.data['total']}"
+    if not job.data["total"] and not job.data["fetched"]:
+        text = "Новых видео нет: всё уже сконвертировано"
     if job.data["fetched"]:
         text += f", получено: {job.data['fetched']}"
     notify(text)
@@ -732,19 +769,27 @@ def start(options):
     inhibit = env("CAMSEND_INHIBIT",
                   "systemd-inhibit --what=sleep --who=CamSend --why=Copying-camera-clips")
     command = [*shlex.split(inhibit), sys.executable, str(Path(__file__).resolve()),
-               *(f"--{n}={getattr(options, n.replace('-', '_'))}" for n in SETTINGS), "run",
-               *options.files]
+               *(f"--{n}={getattr(options, n.replace('-', '_'))}" for n in SETTINGS), f"--again={options.again}",
+               "run", *options.files]
     subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return 0
 
 
-def pick(options):
+def again(options):
+    """Convert once more the files the last job found already done."""
+    options.files = [f for f in read_json(STATE / "job.json", dict).get("already", [])
+                     if isinstance(f, str) and f.startswith("/")]
+    options.again = str(int(time.time()))
+    return start(options) if options.files else 1
+
+
+def pick(options, folder=False):
     """The desktop's own file dialog; cancelling it starts nothing."""
     command = env("CAMSEND_PICKER", "omarchy-file-select")
     chosen = subprocess.run(
-        [command, "--title", "CamSend", "--multiple",
-         "--extensions", " ".join(e.lstrip(".") for e in VIDEO)],
+        [command, "--title", "CamSend", *(["--directory"] if folder else [
+            "--multiple", "--extensions", " ".join(e.lstrip(".") for e in VIDEO)])],
         stdout=subprocess.PIPE, text=True)
     options.files = [line for line in chosen.stdout.splitlines() if line.startswith("/")]
     return start(options) if chosen.returncode == 0 and options.files else 1
@@ -813,9 +858,11 @@ def main(argv):
                         help="how long an idle SSH connection stays open without asking again")
     parser.add_argument("--fetch-to", default="~/Videos/CamSend",
                         help="folder here for the converted videos; empty leaves them on the mini")
-    parser.add_argument("command", choices=("status", "start", "run", "pick", "cancel", "connect",
-                                            "dismiss"))
-    parser.add_argument("files", nargs="*", help="videos to convert instead of the camera card")
+    parser.add_argument("command", choices=("status", "start", "run", "pick", "pick-folder", "again",
+                                            "cancel", "connect", "dismiss"))
+    parser.add_argument("--again", default="", help=argparse.SUPPRESS)
+    parser.add_argument("files", nargs="*",
+                        help="videos or folders to convert instead of the camera card")
     options = parser.parse_intermixed_args(argv)
     options.files = [os.path.abspath(f) for f in options.files]     # remembered across runs
     if not options.host or options.host.startswith("-"):
@@ -829,8 +876,10 @@ def main(argv):
         return start(options)
     if options.command == "run":
         return run(options)
-    if options.command == "pick":
-        return pick(options)
+    if options.command in ("pick", "pick-folder"):
+        return pick(options, options.command == "pick-folder")
+    if options.command == "again":
+        return again(options)
     if options.command == "cancel":
         return cancel(options)
     if options.command == "connect":

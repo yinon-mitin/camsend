@@ -68,11 +68,32 @@ drive_missing() {
 probe() {
     local file=$1
     shift
-    case $(head -c 8 "$file" | od -An -tx1 | tr -d ' \n') in
-        ????????66747970) ffprobe -v error -f mov -protocol_whitelist file "$@" "$file" ;;
+    case $(head -c 12 "$file" | od -An -tx1 | tr -d ' \n') in
+        ????????66747970*) ffprobe -v error -f mov -protocol_whitelist file "$@" "$file" ;;
         1a45dfa3*) ffprobe -v error -f matroska -protocol_whitelist file "$@" "$file" ;;
+        52494646????????41564920) ffprobe -v error -f avi -protocol_whitelist file "$@" "$file" ;;
+        464c5601*) ffprobe -v error -f flv -protocol_whitelist file "$@" "$file" ;;
+        3026b2758e66cf11*) ffprobe -v error -f asf -protocol_whitelist file "$@" "$file" ;;
+        000001ba*) ffprobe -v error -f mpeg -protocol_whitelist file "$@" "$file" ;;
+        # Cameras' MOV files may skip ftyp and open with another atom.
+        ????????6d6f6f76*|????????6d646174*|????????77696465*|????????66726565*)
+            ffprobe -v error -f mov -protocol_whitelist file "$@" "$file" ;;
+        47*|????????47*)
+            is_stream "$file" || return 1
+            ffprobe -v error -f mpegts -protocol_whitelist file "$@" "$file" ;;
         *) return 1 ;;
     esac
+}
+
+byte_at() {
+    od -An -tx1 -j "$2" -N 1 "$1" | tr -d ' \n'
+}
+
+# MPEG-TS has no signature, only a 47 opening each packet: 188 bytes apart, or 192
+# with a 4-byte timestamp in front (AVCHD cameras).
+is_stream() {
+    [ "$(byte_at "$1" 0)$(byte_at "$1" 188)$(byte_at "$1" 376)" = 474747 ] ||
+        [ "$(byte_at "$1" 4)$(byte_at "$1" 196)$(byte_at "$1" 388)" = 474747 ]
 }
 
 duration_of() {
@@ -80,7 +101,7 @@ duration_of() {
 }
 
 # ForgeFF lets FFmpeg guess the format, so only files that FFmpeg can only
-# guess as MP4/MOV or Matroska/WebM are handed to it.
+# guess as the container found above are handed to it.
 is_clip() {
     [ -n "$(duration_of "$1")" ]
 }

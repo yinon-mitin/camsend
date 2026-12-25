@@ -66,7 +66,11 @@ exit 0
 FAKE_FFPROBE = r'''#!/bin/bash
 file=${!#}
 container=mov
-[[ $(head -c 4 "$file" | od -An -tx1 | tr -d ' ') == 1a45dfa3 ]] && container=matroska
+case $(head -c 12 "$file" | od -An -tx1 | tr -d ' \n') in
+  1a45dfa3*) container=matroska ;;
+  52494646????????41564920) container=avi ;;
+  47*|????????47*) container=mpegts ;;
+esac
 [[ "$*" == *"-f $container -protocol_whitelist file"* ]] || exit 9
 if [[ "$*" == *codec_name* ]]; then echo hevc; else LC_ALL=C sed -n '1s/.*duration=//p' "$file"; fi
 '''
@@ -881,6 +885,101 @@ class CamSendTest(unittest.TestCase):
         fake.write_text("ffconcat version 1.0 duration=13.4\n")
         self.camsend("run", str(fake))
         self.assertEqual((self.job()["failed"], self.encoded()), (["list.webm"], 0))
+
+    # any video, from anywhere
+
+    def test_70_file_that_is_already_here_is_shown_not_silently_dropped(self):
+        video = self.webm("talk.webm")
+        self.camsend("run", str(video))
+        self.camsend("run", str(video))
+        job = self.job()
+        self.assertEqual((job["phase"], job["total"], job["already"]), ("done", 0, [str(video)]), job)
+        self.assertEqual([(f["name"], f["state"]) for f in job["files"]], [("talk.webm", "received")])
+        self.assertGreater(job["files"][0]["output_size"], 0)
+        self.assertEqual(self.encoded(), 1)
+
+    def test_70_again_converts_it_once_more(self):
+        video = self.webm("talk.webm")
+        self.camsend("run", str(video))
+        self.camsend("run", str(video))
+        self.camsend("again")
+        self.wait_for(lambda: self.job()["total"] == 1 and self.phase() == "done", "nothing ran")
+        self.assertEqual(self.encoded(), 2)
+        self.assertEqual(self.local(), ["talk.mp4", "talk_2.mp4"])
+
+    def test_70_again_without_such_files_does_nothing(self):
+        self.assertNotEqual(self.camsend("again").returncode, 0)
+        self.assertIsNone(self.phase())
+
+    def test_70_other_settings_mean_a_new_conversion(self):
+        video = self.webm("talk.webm")
+        self.camsend("run", str(video), "--bits=10")
+        self.camsend("run", str(video))
+        self.assertEqual((self.job()["converted"], self.encoded()), (1, 2))
+        self.assertIn("hevc-8bit", self.log.read_text().splitlines()[1])
+
+    def test_71_folder_is_searched_for_videos(self):
+        self.webm("one.webm")
+        folder = self.webm("two.webm").parent
+        (folder / "trip").mkdir()
+        self.clip("three.MP4", card=folder / "trip")
+        self.clip(".hidden.mp4", card=folder)
+        (folder / "notes.txt").write_text("x")
+        self.camsend("run", str(folder))
+        job = self.job()
+        self.assertEqual((job["phase"], job["converted"], job["skipped"]), ("done", 3, 0), job)
+        self.assertEqual(self.local(), ["one.mp4", "three.mp4", "two.mp4"])
+
+    def test_71_own_results_inside_the_folder_are_left_alone(self):
+        folder = self.webm("one.webm").parent
+        self.options += [f"--fetch-to={folder}/CamSend"]
+        self.camsend("run", str(folder))
+        self.camsend("run", str(folder))
+        self.assertEqual((self.job()["total"], self.encoded()), (0, 1))
+
+    def test_71_folder_without_videos_says_so(self):
+        (self.tmp / "empty").mkdir()
+        self.camsend("run", str(self.tmp / "empty"))
+        self.assertEqual(self.job()["error"], "no-video")
+
+    def test_71_pick_folder(self):
+        folder = self.webm("one.webm").parent
+        picker = self.script("picker", f'#!/bin/bash\n[[ "$*" == *--directory* ]] && echo "{folder}"\n')
+        self.camsend("pick-folder", CAMSEND_PICKER=str(picker))
+        self.wait_for(lambda: self.phase() == "done", "job never finished")
+        self.assertEqual(self.local(), ["one.mp4"])
+
+    def test_72_other_containers_are_accepted(self):
+        folder = self.tmp / "old"
+        folder.mkdir()
+        text = b" duration=13.4\n"
+        (folder / "a.avi").write_bytes(b"RIFF\x01\x02\x03\x04AVI " + text)
+        packet = b"\x47" + text.ljust(187, b".")
+        (folder / "b.ts").write_bytes(packet * 4)
+        (folder / "c.MTS").write_bytes((b"\0\0\0\0" + packet) * 4)
+        (folder / "d.ts").write_bytes(b"G" + text * 40)      # only looks like a stream at first
+        self.camsend("run", str(folder))
+        job = self.job()
+        self.assertEqual((job["converted"], job["failed"]), (3, ["d.ts"]), job)
+
+    def test_72_real_ffprobe_reads_every_container(self):
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.skipTest("needs ffmpeg")
+        (self.bin / "ffprobe").unlink()
+        self.script("forgeff", '#!/bin/bash\nwhile (($#)); do [[ $1 == --output ]] && out=$2; shift; done\n'
+                    'ffmpeg -v error -y -f lavfi -i testsrc=d=2:s=64x64 -c:v libx265 '
+                    '-x265-params log-level=none -tag:v hvc1 "$out"\n')
+        folder = self.tmp / "real"
+        folder.mkdir()
+        names = ("a.avi", "b.ts", "c.m2ts", "d.mpg", "e.flv", "f.wmv", "g.3gp", "h.mkv", "i.webm", "j.mov")
+        for name in names:
+            codec = {"g.3gp": ["-c:v", "libx264"], "i.webm": ["-c:v", "libvpx-vp9"]}.get(name, [])
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=d=2:s=64x64",
+                            *codec, str(folder / name)], check=True)
+        self.camsend("run", str(folder))
+        job = self.job()
+        self.assertEqual((job["converted"], job["failed"]), (len(names), []), job)
 
     def test_41_pick_starts_with_the_chosen_files(self):
         video = self.webm("My talk.webm")
